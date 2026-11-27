@@ -1,0 +1,66 @@
+# docker compose up -d --build
+#   User app:            http://localhost:8000
+#   Caregiver dashboard: http://localhost:8000/caregiver
+#
+# The backend uses the Ollama already running on the host PC (or OpenAI: see .env.example).
+
+services:
+  frontend:
+    build: ./frontend
+    image: elderly-companion-frontend:latest
+    ports:
+      - "${PORT:-8000}:80"
+    volumes:
+      # Live editing: nginx serves the files straight from ./frontend, so saving a file and
+      # refreshing the browser is enough. (Changes to nginx.conf need: docker compose restart frontend)
+      - ./frontend:/usr/share/nginx/html:ro
+      - ./frontend/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    image: elderly-companion-backend:latest
+    # No published port: only reachable through the frontend proxy.
+    # Live editing: --reload restarts the server whenever a file in ./backend/app changes.
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000",
+              "--reload", "--reload-dir", "/srv/backend/app"]
+    environment:
+      # Docker Desktop on Windows doesn't pass file-change events into the container,
+      # so the reloader checks for changes by polling instead.
+      WATCHFILES_FORCE_POLLING: "true"
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      LLM_MODEL: ${LLM_MODEL:-qwen2.5:3b}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      PERSONA_NAME: ${PERSONA_NAME:-Ronnie}
+      PROFILE_MODE: ${PROFILE_MODE:-multi}
+      WAKE_ALIASES: ${WAKE_ALIASES:-}
+      END_OF_SPEECH_SECONDS: ${END_OF_SPEECH_SECONDS:-1.8}
+      FOLLOWUP_SECONDS: ${FOLLOWUP_SECONDS:-20}
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-24h}
+      EXTRACTION_DELAY_SECONDS: ${EXTRACTION_DELAY_SECONDS:-30}
+      CAREGIVER_PIN: ${CAREGIVER_PIN:-1234}
+      CALENDAR_PROVIDER: ${CALENDAR_PROVIDER:-mock}
+      CALENDAR_SEED: ${CALENDAR_SEED:-demo}
+      CALENDAR_LEAD_MINUTES: ${CALENDAR_LEAD_MINUTES:-60}
+      CALENDAR_MOCK_LATENCY: ${CALENDAR_MOCK_LATENCY:-0.3}
+      CALENDAR_MOCK_FAILURE_RATE: ${CALENDAR_MOCK_FAILURE_RATE:-0}
+      EMERGENCY_NUMBER: ${EMERGENCY_NUMBER:-your local emergency number, like 999 in the UK or 911 in the US}
+      STT_MIN_LOGPROB: ${STT_MIN_LOGPROB:--1.0}
+      TZ: ${TZ:-Europe/London}
+    extra_hosts:
+      # Reach Ollama on the host (automatic on Docker Desktop, needed on Linux).
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - companion-data:/srv/data
+      # Live editing: the container runs the code in ./backend/app directly.
+      # (Changes to requirements.txt or the Dockerfile still need: docker compose up -d --build)
+      - ./backend/app:/srv/backend/app
+    restart: unless-stopped
+
+volumes:
+  companion-data:

@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Caregiver Dashboard</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="caregiver.css">
+</head>
+<body>
+  <section id="login" class="login">
+    <h1>Caregiver dashboard</h1>
+    <form id="loginForm">
+      <label for="pin">Enter your PIN</label>
+      <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" required>
+      <button class="btn">Open dashboard</button>
+      <p id="loginError" class="error" role="alert"></p>
+    </form>
+  </section>
+
+  <div id="app" hidden>
+    <header class="top">
+      <div>
+        <h1 id="title">Caregiver dashboard</h1>
+        <p id="subtitle" class="muted"></p>
+      </div>
+      <div class="top-actions">
+        <select id="profileSelect" aria-label="Profile"></select>
+        <button id="deleteProfileBtn" class="btn ghost danger">Delete profile</button>
+        <button id="refreshBtn" class="btn ghost">Refresh</button>
+        <button id="logoutBtn" class="btn ghost">Lock</button>
+      </div>
+    </header>
+
+    <p id="noProfiles" class="muted" hidden>No profiles yet. Open the user app and tap “Start a new profile”.</p>
+    <main class="grid">
+      <section class="card span-2" id="concernsCard">
+        <h2>Safety alerts</h2>
+        <ul id="concerns" class="list"></ul>
+      </section>
+
+      <section class="card">
+        <h2>Mood (last 14 days)</h2>
+        <div id="moodChart" class="mood-chart" role="img" aria-label="Mood per day"></div>
+        <div class="legend">
+          <span><i class="sw positive"></i>Positive</span>
+          <span><i class="sw neutral"></i>Neutral</span>
+          <span><i class="sw low"></i>Low</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Loneliness</h2>
+        <div id="loneliness"></div>
+        <p class="muted small">UCLA 3-item scale, 3 (low) to 9 (high). Asked gently in conversation and repeated
+          every 3 weeks.</p>
+      </section>
+
+      <section class="card">
+        <h2>Personality overview</h2>
+        <div id="traits" class="traits"></div>
+        <p id="qProgress" class="muted small"></p>
+      </section>
+
+      <section class="card">
+        <h2>Questionnaire answers</h2>
+        <p class="muted small">How each answer was scored. Remove one if it was scored from an unrelated reply;
+          the question will be asked again later.</p>
+        <ul id="questionnaire" class="list compact"></ul>
+      </section>
+
+      <section class="card">
+        <h2>Calendar <span id="calSource" class="muted small"></span></h2>
+        <div id="calendar"></div>
+        <form id="eventForm" class="calendar-form">
+          <input id="eSummary" placeholder="e.g. Dentist check-up" required maxlength="200" aria-label="Event">
+          <input id="eStart" type="datetime-local" required aria-label="Starts">
+          <select id="eDuration" aria-label="Length">
+            <option value="30">30 min</option>
+            <option value="60" selected>1 hour</option>
+            <option value="120">2 hours</option>
+          </select>
+          <input id="eWhere" placeholder="Where (optional)" maxlength="200" aria-label="Where">
+          <button class="btn">Add to calendar</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>Reminders</h2>
+        <ul id="reminders" class="list"></ul>
+        <form id="reminderForm" class="reminder-form">
+          <input id="rText" placeholder="e.g. Take blood pressure tablet" required maxlength="200" aria-label="Reminder">
+          <input id="rWhen" type="datetime-local" required aria-label="When">
+          <select id="rRepeat" aria-label="Repeat">
+            <option value="none">Once</option>
+            <option value="daily">Every day</option>
+          </select>
+          <button class="btn">Add</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>Meals logged</h2>
+        <ul id="meals" class="list compact"></ul>
+      </section>
+
+      <section class="card">
+        <h2>What the companion remembers</h2>
+        <ul id="memories" class="list compact"></ul>
+      </section>
+
+      <section class="card span-2">
+        <h2>Conversations</h2>
+        <div id="conversations" class="transcript"></div>
+      </section>
+
+      <section class="card span-2">
+        <h2>Research settings</h2>
+        <div class="row">
+          <label for="condition">Study condition</label>
+          <select id="condition">
+            <option value="adaptive">Adaptive (tone matches personality)</option>
+            <option value="control">Control (neutral tone)</option>
+          </select>
+          <a id="exportLink" class="btn ghost" href="#">Export data (JSON)</a>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="caregiver.js"></script>
+</body>
+</html>

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Companion</title>
+  <meta name="theme-color" content="#1d4e5c">
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="startScreen" class="start-screen">
+    <h1 id="startTitle">Hello!</h1>
+    <p id="startHint">Tap Start once. After that, just say hello to me by name whenever you want to talk.</p>
+    <button id="startBtn" class="big-btn">Start</button>
+    <div id="profileList" class="profile-list" hidden></div>
+    <a id="caregiverLink" class="caregiver-link" href="/caregiver" hidden>Caregiver dashboard (PIN needed)</a>
+  </div>
+
+  <header class="topbar">
+    <div>
+      <div id="clock" class="clock"></div>
+      <div id="date" class="date"></div>
+      <div id="whoLabel" class="who" hidden></div>
+    </div>
+    <div class="topbar-actions">
+      <button id="switchBtn" class="text-btn" hidden>Switch profile</button>
+      <button id="settingsBtn" class="text-btn" aria-label="Settings">Settings</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section id="reminderBanner" class="banner" role="alert" hidden>
+      <p id="reminderText"></p>
+      <button id="reminderOk" class="big-btn small">OK, thank you</button>
+    </section>
+
+    <section id="conversation" class="conversation" aria-live="polite" aria-label="Conversation"></section>
+
+    <section class="talk-area">
+      <button id="talkBtn" class="talk-btn" data-state="off" aria-describedby="statusText">
+        <span class="mic" aria-hidden="true"></span>
+        <span id="talkLabel">Starting…</span>
+      </button>
+      <p id="statusText" class="status" aria-live="polite">Connecting…</p>
+      <p id="timing" class="timing" hidden></p>
+      <details class="type-instead">
+        <summary>Type instead</summary>
+        <form id="textForm" class="text-form">
+          <input id="textInput" type="text" autocomplete="off" placeholder="Type a message" aria-label="Message">
+          <button type="submit" class="big-btn small">Send</button>
+        </form>
+      </details>
+    </section>
+
+    <section class="today" aria-labelledby="todayTitle">
+      <h2 id="todayTitle">Today</h2>
+      <ul id="todayList" class="today-list"></ul>
+    </section>
+  </main>
+
+  <dialog id="settingsDialog" class="settings">
+    <h2>Settings</h2>
+    <fieldset>
+      <legend>Text size</legend>
+      <div class="choice-row" data-setting="textSize">
+        <button type="button" data-value="normal">Normal</button>
+        <button type="button" data-value="large">Large</button>
+        <button type="button" data-value="xlarge">Extra large</button>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Voice speed</legend>
+      <div class="choice-row" data-setting="voiceSpeed">
+        <button type="button" data-value="0.75">Slower</button>
+        <button type="button" data-value="0.9">Normal</button>
+        <button type="button" data-value="1.05">Faster</button>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Privacy</legend>
+      <label class="toggle">
+        <input id="shareToggle" type="checkbox">
+        <span>Let my caregiver read our conversations</span>
+      </label>
+      <p class="hint">Your caregiver can always see reminders and safety alerts.</p>
+    </fieldset>
+    <fieldset>
+      <legend>Testing</legend>
+      <label class="toggle">
+        <input id="timingToggle" type="checkbox">
+        <span>Show how long each reply takes</span>
+      </label>
+    </fieldset>
+    <form method="dialog"><button class="big-btn">Done</button></form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
