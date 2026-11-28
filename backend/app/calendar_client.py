@@ -244,7 +244,7 @@ def make_calendar(settings, db: Database, pid: int) -> CalendarClient:
 # ---------------------------------------------------------------- cached view for the conversation
 @dataclass
 class Agenda:
-    """Today's and tomorrow's events, cached so a conversation turn never waits on the calendar API.
+    """The coming week's events, cached so a conversation turn never waits on the calendar API.
 
     `refresh()` runs in the background (every few minutes, and after the caregiver changes something).
     If the calendar can't be reached, the last good copy is kept and `stale` is set.
@@ -255,6 +255,7 @@ class Agenda:
     fetched_day: date | None = None
     fetched_at: float = 0.0  # time.monotonic()
     stale: bool = False
+    days: int = 8  # today + the next week, so "my appointment next Tuesday" is in the notes
 
     def needs_refresh(self, now: datetime | None = None) -> bool:
         now = now or datetime.now()
@@ -264,7 +265,7 @@ class Agenda:
         now = now or datetime.now()
         midnight = datetime.combine(now.date(), datetime.min.time())
         try:
-            self.events = await self.client.list_events(midnight, midnight + timedelta(days=2))
+            self.events = await self.client.list_events(midnight, midnight + timedelta(days=self.days))
         except Exception as e:  # any failure of the external service: keep what we had
             self.stale = True
             log.warning("Calendar refresh failed (%s); keeping %d cached events.", e, len(self.events))
@@ -293,6 +294,10 @@ class Agenda:
 
         lines = ["Their calendar today: " + ("; ".join(fmt(e) for e in today) if today else "nothing booked") + ".",
                  "Tomorrow: " + ("; ".join(e.spoken() for e in tomorrow) if tomorrow else "nothing booked") + "."]
+        later = [e for e in self.events if e.start.date() > now.date() + timedelta(days=1)]
+        if later:
+            lines.append("Later this week: " + "; ".join(
+                f"{e.start:%A} {e.spoken()}" for e in later[:6]) + ".")
         if self.stale:
             lines.append("(The calendar couldn't be updated just now, so this may be out of date.)")
         lines.append("Only bring up the calendar when it's relevant or they ask; never invent other appointments.")

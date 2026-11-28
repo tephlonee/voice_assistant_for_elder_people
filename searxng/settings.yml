@@ -1,0 +1,23 @@
+# SearXNG settings for the companion's live lookups (news, results, prices).
+# Only the backend talks to it (no published port), so the bot limiter is off and JSON output is on.
+use_default_settings: true
+
+general:
+  instance_name: "companion-search"
+
+server:
+  # Overridden by the SEARXNG_SECRET environment variable (see docker-compose.yml).
+  secret_key: "change-me-via-SEARXNG_SECRET"
+  limiter: false
+  image_proxy: false
+
+engines:
+  # Reuters rejects automated requests (HTTP 401), which only fills the log with warnings.
+  - name: reuters
+    disabled: true
+
+search:
+  safe_search: 1
+  formats:
+    - html
+    - json

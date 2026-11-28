@@ -17,18 +17,20 @@ By default everything runs on one PC. OpenAI can optionally be used for the lang
 
 ```powershell
 copy .env.example .env      # then edit: CAREGIVER_PIN, and the LLM settings below
+ollama pull nomic-embed-text   # small model for memory retrieval (needed with either LLM provider)
 docker compose up -d --build
 ```
 
 - **User app:** http://localhost:8000
 - **Caregiver dashboard:** http://localhost:8000/caregiver
 
-There are two services:
+There are two services (plus an optional third):
 
 | Service | What it does |
 |---|---|
 | `frontend` | nginx serves the user app and the caregiver dashboard, and forwards `/api` and `/ws` to the backend. It's the only published port. |
 | `backend` | FastAPI handles the voice loop, speech-to-text and text-to-speech, and the database. It's only reachable through the frontend. It uses the Ollama running on your host PC. |
+| `search` | Optional: SearXNG, a self-hosted search engine, if you'd rather not use Tavily. Starts only with `docker compose --profile searxng up -d` and `SEARCH_PROVIDER=searxng`. |
 
 The backend image downloads the Piper voice and the Whisper model at build time, so it starts without needing the internet. Conversations and profiles are stored in the `companion-data` volume and survive rebuilds.
 
@@ -92,6 +94,12 @@ The phone also needs to trust mkcert's root certificate. Run `mkcert -CAROOT` to
 | `PERSONA_NAME` | `Ronnie` | Also the wake word |
 | `PROFILE_MODE` | `multi` | `multi`: several people share the device (testing), and the app starts with a profile picker. `single`: one person per device, always profile 1. |
 | `CAREGIVER_PIN` | `1234` | **Change this** |
+| `EMBED_PROVIDER` / `EMBED_MODEL` | `ollama` / `nomic-embed-text` | Memory retrieval by meaning (`ollama pull nomic-embed-text`). `none`: keyword matching. Uses `OLLAMA_URL` unless `EMBED_URL` is set, so it also works with `LLM_PROVIDER=openai`. |
+| `MEMORY_MIN_SIMILARITY` / `MEMORY_MIN_MARGIN` | `0.55` / `0.08` | How related a memory must be to be used (see "Memory retrieval") |
+| `SEARCH_PROVIDER` | `tavily` | Live search: `tavily` (needs `TAVILY_API_KEY`), `searxng` (the optional `search` service), `mock` (canned results) or `none` |
+| `TAVILY_API_KEY` | | Key from https://tavily.com |
+| `WEATHER_PROVIDER` | `open-meteo` | Free, no key. `none` turns weather off. |
+| `SEARXNG_SECRET` | `change-me` | Secret for the SearXNG service, if you use it |
 | `EMERGENCY_NUMBER` | UK/US text | Spoken in safety replies |
 | `DB_PATH` | `backend/data/companion.db` | |
 
@@ -115,7 +123,9 @@ Every module in `backend/app/` can be run on its own. Run them as modules from `
 | `python -m app.speech file recording.wav` | Transcribe an existing file (wav, mp3, m4a, webm) |
 | `python -m app.speech tts "Hello" -o hello.wav` | Piper voice (text-to-speech) |
 | `python -m app.llm "Hello"` / `--provider openai` / `--json` | Talks to the language model directly. Leave out the prompt for an interactive chat. |
-| `python -m app.engine --name Margaret --drip-now` | Full conversation in the terminal, showing extracted memories, reminders, meals, mood and questionnaire items. `/profile`, `/prompt` and `/memories` show what's going on inside. |
+| `python -m app.engine --name Margaret --drip-now` | Full conversation in the terminal, showing extracted memories, reminders, appointments, meals, mood and questionnaire items. `/profile`, `/prompt`, `/memories` and `/calendar` show what's going on inside. `--town Leeds`, `--search mock`, `--no-embed` change the lookups and retrieval. |
+| `python -m app.embeddings "my grandson is coming" "Tom visits on Sunday" "Johnny likes pizza"` | How similar a message is to some memories, and which would be used |
+| `python -m app.lookup "What's the weather like?" --town Leeds` / `"How did United get on?"` / `--plan-only "..."` | Live lookups: whether a message triggers one, the search query sent, and the results Ronnie would get |
 | `python -m app.calendar_client` / `--days 14 --seed alice` / `--google` / `--stats 365` | The simulated calendar: a week of events, the same events as Google API JSON, or how often each kind of event occurs |
 | `python -m app.wake "Hi Ronny, what's on today?" "Bonnie and Clyde is on"` | Whether a transcript would wake the assistant, and what's left after the name |
 | `python -m app.personality score tipi1=6 ucla1=3` | Trait scoring and the tone instructions for both study conditions |
@@ -164,13 +174,14 @@ For faster or smarter replies, use a smaller model (`LLM_MODEL=qwen2.5:1.5b`) or
 
 ## Calendar (simulated)
 
-Ronnie knows what's on the user's calendar today and tomorrow. She can answer "What am I doing tomorrow?", mentions the next event when greeting, and gives a spoken heads-up an hour before each one (`CALENDAR_LEAD_MINUTES`). The caregiver dashboard shows the next 7 days, and the caregiver can add or cancel events there.
+Ronnie knows what's on the user's calendar for the coming week (today and tomorrow in detail). She can answer "What am I doing tomorrow?", mentions the next event when greeting, and gives a spoken heads-up an hour before each one (`CALENDAR_LEAD_MINUTES`). The **Calendar** panel next to the conversation shows today's reminders and the next five appointments; **See the full calendar** opens a month view (`/calendar`) where tapping a day lists everything on it. Appointments the user mentioned in conversation are marked. The caregiver dashboard shows the next 7 days, and the caregiver can add or cancel events there.
 
 For now the calendar is a **mock of an external calendar API** (`backend/app/calendar_client.py`):
 - **Interface:** it uses the same shape as Google Calendar API v3 (`events.list` with a time range, `events.insert`, `events.delete`, and Google's event JSON). A real Google client can replace it later without changes to the rest of the app.
 - **Generated events:** a plausible week for an older adult. Weekly anchors usually happen (lunch club on Tuesdays, Sunday service, bin day), and occasional one-offs are drawn by chance (GP, pharmacy, hairdresser, family visit). Events don't overlap.
 - **Reproducible:** events are seeded by `CALENDAR_SEED` and the date, so a given day always has the same events, on every machine and after restarts. Give each study participant a different seed.
 - **Caregiver changes** (added or cancelled events) are stored in the database.
+- **Appointments from conversation:** when the user says "I've got the doctor next Tuesday at 3", note-taking adds it to the calendar (`created_by = user`), after the same check as memories that they really said it. It's skipped if a similar event is already there at that time.
 - **Behaves like a remote API:** each call takes about `CALENDAR_MOCK_LATENCY` seconds, and `CALENDAR_MOCK_FAILURE_RATE` makes some calls fail. The conversation reads from a cached copy that refreshes every 10 minutes, so a slow or failed calendar call never delays a reply. If the calendar can't be reached, Ronnie keeps the last copy and is told it may be out of date.
 
 ## Profiles
@@ -188,6 +199,27 @@ Each person using the app has a profile. Everything Ronnie stores belongs to one
 - Meals must be things the user mentioned, and reminders are only saved if the user asked to be reminded.
 - Rejected notes are logged as `Rejected memory ...` in `docker compose logs backend`.
 - Memories are only given to the model when they relate to what the user just said, and each is shown with the date it was learned.
+
+## Memory retrieval
+
+Only memories related to what the user just said are given to the model; unrelated ones invite it to bring them up out of the blue.
+- **By meaning:** each memory is embedded with a small Ollama model (`nomic-embed-text`, about 65 ms per message). Existing memories are embedded at startup and new ones after note-taking.
+- **The rule:** a memory is used if its similarity to the message is at least `MEMORY_MIN_SIMILARITY` **and** at least `MEMORY_MIN_MARGIN` above the median for that person's memories. Small embedding models rate most sentence pairs 0.45 to 0.6, so the margin is what separates "my grandson is coming round" (finds Tom) from "we're playing on Sunday" (doesn't).
+- **Fallback:** if the embedding model isn't available, keyword overlap is used, ignoring weekday and time words.
+- `docker compose logs backend` shows `Memories for '...'` with the scores of what was used.
+
+## Live lookups and location
+
+Ronnie can look up the weather, news, football results and prices. The app decides, not the model: a question about current information (keyword rules in `backend/app/lookup.py`) makes Ronnie say "Let me have a quick look for you", fetch, and answer only from the results.
+- **Weather:** Open-Meteo, for the user's town.
+- **Everything else:** [Tavily](https://tavily.com), a search API built for AI apps. It returns clean snippets and a one-line summary. News and sport questions are cut down to the topic ("Manchester United result") and use its news mode (the past week). Without an account, use the self-hosted [SearXNG](https://docs.searxng.org) service instead (`SEARCH_PROVIDER=searxng`, `docker compose --profile searxng up -d`).
+- **Privacy:** only the topic is sent (names and filler words removed), plus the town for local questions. Never the conversation. With Tavily the query leaves the device; with SearXNG it goes to the search engines SearXNG asks.
+- **Location:** the caregiver can set the town in **About them** on the dashboard. If it isn't set and a question needs it, Ronnie asks which town and says why, then answers the original question.
+- **No invented abilities:** Ronnie is told what the app can really do. Sentences promising anything else ("I'll call the surgery", "I've saved that" when nothing was asked) are removed from the reply.
+
+## Questionnaire delivery
+
+The model never words the questionnaire items. It replies to the user as usual (told not to end with a question), then the app adds a short lead-in ("Can I ask you something? I like getting to know you better.") and the item in its fixed wording, so every participant hears the same question. Items are skipped when the user is asking something, upset, or correcting Ronnie. After an answer, Ronnie is asked to respond to it warmly instead of "Got it".
 
 ## How it works
 

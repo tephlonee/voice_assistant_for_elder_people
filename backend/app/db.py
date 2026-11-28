@@ -3,7 +3,9 @@
 Schema versions (stored in PRAGMA user_version):
   0  original single-user schema: one `profile` row (id=1), no profile column on other tables.
   1  `profiles` table; every other table has `profile_id` -> profiles(id) ON DELETE CASCADE.
-Opening a version-0 database backs it up next to itself and migrates it (all rows go to profile 1).
+  2  profiles: town, country (for weather/local lookups), pending_field/pending_query (a question Ronnie
+     asked to fill a gap); memories: embedding + embedding_model (semantic retrieval).
+Opening an older database backs it up next to itself and migrates it (v0 rows all go to profile 1).
 """
 from __future__ import annotations
 
@@ -16,7 +18,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 PROFILE_FK = "profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE"
 
@@ -35,7 +37,11 @@ TABLE_SQL: dict[str, str] = {
         share_transcripts INTEGER NOT NULL DEFAULT 0,
         voice_speed REAL NOT NULL DEFAULT 0.9,
         created_at TEXT,
-        last_active TEXT
+        last_active TEXT,
+        town TEXT,                                  -- city level only, never the street
+        country TEXT,
+        pending_field TEXT,                         -- e.g. "town": Ronnie asked for it last turn
+        pending_query TEXT                          -- the question that needed it, answered once known
     )""",
     "messages": f"""CREATE TABLE messages (
         id INTEGER PRIMARY KEY,
@@ -53,7 +59,9 @@ TABLE_SQL: dict[str, str] = {
         kind TEXT NOT NULL,                         -- people | routine | interests (onboarding) | fact
         content TEXT NOT NULL,
         evidence TEXT,                              -- the user's words the fact was taken from
-        ts TEXT NOT NULL
+        ts TEXT NOT NULL,
+        embedding BLOB,                             -- float32 vector for semantic retrieval
+        embedding_model TEXT                        -- which model made it (re-embedded if it changes)
     )""",
     "questionnaire_responses": f"""CREATE TABLE questionnaire_responses (
         id INTEGER PRIMARY KEY,
@@ -124,7 +132,15 @@ CREATE INDEX IF NOT EXISTS idx_concerns_profile ON concerns(profile_id);
 TABLES = tuple(TABLE_SQL)
 CHILD_TABLES = TABLES[1:]
 PROFILE_FIELDS = ("name", "chat_preference", "onboarding_step", "condition", "pending_item", "drip_date",
-                  "drip_count", "drip_last", "share_transcripts", "voice_speed", "last_active")
+                  "drip_count", "drip_last", "share_transcripts", "voice_speed", "last_active",
+                  "town", "country", "pending_field", "pending_query")
+
+# Columns added after v1: (version, table, column definition).
+ADDED_COLUMNS = [
+    (2, "profiles", "town TEXT"), (2, "profiles", "country TEXT"),
+    (2, "profiles", "pending_field TEXT"), (2, "profiles", "pending_query TEXT"),
+    (2, "memories", "embedding BLOB"), (2, "memories", "embedding_model TEXT"),
+]
 
 
 def now_str(dt: datetime | None = None) -> str:
@@ -152,8 +168,11 @@ class Database:
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
         existing = self._tables()
         if version == 0 and "profile" in existing:
-            self._migrate_v0_to_v1(existing)
-        elif version == 0:
+            self._migrate_v0_to_v1(existing)  # backs up, and leaves the database at v1
+            self._add_columns(1, backup=False)
+        elif 0 < version < SCHEMA_VERSION:
+            self._add_columns(version)
+        elif version == 0 and "profiles" not in existing:
             with self._conn:
                 for sql in TABLE_SQL.values():
                     self._conn.execute(sql)
@@ -173,6 +192,16 @@ class Database:
 
     def _columns(self, table: str) -> list[str]:
         return [r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")]
+
+    def _add_columns(self, version: int, backup: bool = True) -> None:
+        """v1 -> v2 and later: only new nullable columns, so ALTER TABLE ADD COLUMN is enough."""
+        backup = self._backup(f"v{version}") if backup else "(made before the v0 migration)"
+        log.warning("Upgrading database schema v%d -> v%d. Backup: %s", version, SCHEMA_VERSION, backup)
+        with self._conn:
+            for v, table, column in ADDED_COLUMNS:
+                if v > version and column.split()[0] not in self._columns(table):
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def _migrate_v0_to_v1(self, existing: set[str]) -> None:
         """Single-user schema -> profiles. SQLite can't add a NOT NULL foreign key with ALTER TABLE, so each
@@ -203,7 +232,7 @@ class Database:
             problems = self._conn.execute("PRAGMA foreign_key_check").fetchall()
             if problems:
                 raise RuntimeError(f"Foreign key check failed after migration: {problems[:5]}")
-            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            self._conn.execute("PRAGMA user_version = 1")
             self._conn.execute("COMMIT")
         except Exception:
             self._conn.execute("ROLLBACK")
@@ -270,10 +299,17 @@ class Database:
             return cur.rowcount > 0
 
     def dump(self, pid: int | None = None) -> dict[str, list[dict[str, Any]]]:
+        """All rows as JSON-ready dicts (embedding vectors left out: they're binary and can be recomputed)."""
         if pid is None:
-            return {t: self.query(f"SELECT * FROM {t}") for t in TABLES}
-        return {"profiles": self.query("SELECT * FROM profiles WHERE id = ?", (pid,)),
-                **{t: self.query(f"SELECT * FROM {t} WHERE profile_id = ?", (pid,)) for t in CHILD_TABLES}}
+            data = {t: self.query(f"SELECT * FROM {t}") for t in TABLES}
+        else:
+            data = {"profiles": self.query("SELECT * FROM profiles WHERE id = ?", (pid,)),
+                    **{t: self.query(f"SELECT * FROM {t} WHERE profile_id = ?", (pid,)) for t in CHILD_TABLES}}
+        for rows in data.values():
+            for r in rows:
+                for k in [k for k, v in r.items() if isinstance(v, bytes)]:
+                    del r[k]
+        return data
 
 
 if __name__ == "__main__":

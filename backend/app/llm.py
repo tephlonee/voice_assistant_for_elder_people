@@ -120,7 +120,7 @@ class OllamaProvider:
 def _is_reasoning_model(model: str) -> bool:
     """o-series and gpt-5 models reject `temperature` and spend tokens on hidden reasoning."""
     m = model.lower()
-    return m.startswith(("o1", "o3", "o4", "gpt-5"))
+    return m.startswith(("o1", "o3", "o4", "gpt-5" , "gpt-6-luna"))
 
 
 class OpenAIProvider:
@@ -130,7 +130,7 @@ class OpenAIProvider:
         if client is None:
             from openai import AsyncOpenAI
 
-            client = AsyncOpenAI(api_key=api_key, base_url=base_url or None, timeout=timeout)
+            client = AsyncOpenAI(api_key=api_key, base_url="https://api.openai.com/v1" or None, timeout=timeout)
         self._client = client
         self.model = model
         self.last_stats: dict[str, float] = {}  # OpenAI doesn't report a timing breakdown
@@ -181,7 +181,7 @@ def make_provider(settings) -> OllamaProvider | OpenAIProvider:
     if settings.llm_provider == "openai":
         if not settings.openai_api_key:
             raise RuntimeError("LLM_PROVIDER=openai but OPENAI_API_KEY is not set.")
-        return OpenAIProvider(settings.openai_api_key, settings.openai_model, settings.openai_base_url)
+        return OpenAIProvider(settings.openai_api_key, settings.openai_model , base_url="https://openai.com")
     if settings.llm_provider == "ollama":
         return OllamaProvider(settings.ollama_url, settings.llm_model, keep_alive=settings.ollama_keep_alive)
     raise RuntimeError(f"Unknown LLM_PROVIDER {settings.llm_provider!r}; use 'ollama' or 'openai'.")

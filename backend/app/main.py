@@ -23,10 +23,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import personality, reminders, wake
+from . import memory, personality, reminders, wake
 from .calendar_client import Agenda, CalendarUnavailable, make_calendar
 from .config import Settings
 from .db import Database, now_str
+from .embeddings import make_embedder
+from .lookup import make_lookups
 from .engine import CLARIFY, ONBOARDING, Companion, TurnScheduler
 from .llm import make_provider
 from .speech import Speaker, Transcriber
@@ -39,6 +41,8 @@ db = Database(settings.db_path)
 if settings.profile_mode == "single":
     db.ensure_profile(1)
 llm = make_provider(settings)
+embedder = make_embedder(settings)  # memory retrieval by meaning (None = keywords)
+lookups = make_lookups(settings)    # weather + web search
 scheduler = TurnScheduler(settings.extraction_delay_seconds)  # shared: the LLM does one thing at a time
 _companions: dict[int, Companion] = {}
 transcriber = Transcriber(settings.whisper_model, settings.whisper_compute_type,
@@ -60,7 +64,7 @@ def companion_for(pid: int) -> Companion:
     if pid not in _companions:
         db.profile(pid)  # KeyError if it doesn't exist
         agenda = Agenda(make_calendar(settings, db, pid))
-        _companions[pid] = Companion(db, llm, settings, pid, agenda, scheduler)
+        _companions[pid] = Companion(db, llm, settings, pid, agenda, scheduler, embedder, lookups)
     return _companions[pid]
 
 
@@ -157,6 +161,26 @@ async def _warm_llm() -> None:
         delay = min(delay * 2, 120)
 
 
+async def _backfill_embeddings() -> None:
+    """Give every existing memory a vector (memories saved before embeddings, or after a model change)."""
+    if embedder is None:
+        return
+    delay = 5
+    while True:
+        try:
+            n = 0
+            for prof in db.list_profiles():
+                n += await memory.backfill_embeddings(db, prof["id"], embedder)
+            if n:
+                log.info("Embedded %d memories with %s", n, embedder.model)
+            return
+        except Exception as e:
+            log.warning("Embedding memories failed (%s). Is %s pulled in Ollama (ollama pull %s)? "
+                        "Using keyword matching meanwhile; retrying in %ds.", e, embedder.model, embedder.model, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 300)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     tasks = [
@@ -165,6 +189,7 @@ async def lifespan(_app: FastAPI):
         asyncio.create_task(_warm_llm()),
         asyncio.create_task(_reminder_loop()),
         asyncio.create_task(_calendar_loop()),
+        asyncio.create_task(_backfill_embeddings()),
     ]
     if settings.caregiver_pin == "1234":
         log.warning("Caregiver PIN is the default '1234'. Set CAREGIVER_PIN before real use.")
@@ -174,6 +199,9 @@ async def lifespan(_app: FastAPI):
         t.cancel()
     await scheduler.close()
     await llm.aclose()
+    await lookups.aclose()
+    if embedder:
+        await embedder.aclose()
 
 
 app = FastAPI(title="Elderly Voice Companion", lifespan=lifespan)
@@ -431,14 +459,61 @@ def health() -> dict[str, Any]:
     }
 
 
+def _day_label(d, today) -> str:
+    if d == today:
+        return "Today"
+    if d == today + timedelta(days=1):
+        return "Tomorrow"
+    return f"{d:%A} {d.day} {d:%B}"
+
+
+def _event_json(e, now: datetime) -> dict[str, Any]:
+    return {"id": e.id, "summary": e.summary, "time": e.time_label(), "location": e.location,
+            "start": e.start.isoformat(timespec="minutes"), "end": e.end.isoformat(timespec="minutes"),
+            "all_day": e.all_day, "created_by": e.created_by, "done": not e.all_day and e.end <= now,
+            "day": e.start.date().isoformat(), "day_label": _day_label(e.start.date(), now.date())}
+
+
 @app.get("/api/today")
-def today(pid: int = Depends(current_profile)) -> dict[str, Any]:
+def today(pid: int = Depends(current_profile), upcoming: int = 5) -> dict[str, Any]:
+    """Today's reminders and events, plus the next few appointments (from the cached agenda: instant)."""
     now = datetime.now()
     agenda = companion_for(pid).agenda
     events = agenda.on(now.date()) if agenda else []
+    coming = [e for e in (agenda.events if agenda else []) if e.all_day and e.start.date() >= now.date()
+              or not e.all_day and e.end > now]
+    coming.sort(key=lambda e: (e.start.date(), not e.all_day, e.start))
     return {"reminders": reminders.today(db, pid, now),
-            "events": [{"id": e.id, "summary": e.summary, "time": e.time_label(), "location": e.location,
-                        "done": not e.all_day and e.end <= now} for e in events]}
+            "events": [_event_json(e, now) for e in events],
+            "upcoming": [_event_json(e, now) for e in coming[:max(1, min(upcoming, 20))]]}
+
+
+@app.get("/api/calendar")
+async def calendar_range(start: str | None = None, end: str | None = None,
+                         pid: int = Depends(current_profile)) -> Any:
+    """Events between two dates (inclusive), for the calendar page. Defaults to this month."""
+    now = datetime.now()
+    try:
+        first = datetime.fromisoformat(start) if start else now.replace(day=1)
+        last = datetime.fromisoformat(end) if end else first + timedelta(days=41)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Dates must be YYYY-MM-DD")
+    first = datetime.combine(first.date(), datetime.min.time())
+    last = datetime.combine(last.date(), datetime.min.time()) + timedelta(days=1)
+    if last <= first or (last - first).days > 62:
+        raise HTTPException(status_code=400, detail="Ask for at most 62 days")
+    try:
+        events = await companion_for(pid).agenda.client.list_events(first, last)
+    except CalendarUnavailable as e:
+        return JSONResponse(status_code=503, content={"detail": str(e)})
+    one_off = db.query("SELECT text, due_at FROM reminders WHERE profile_id = ? AND active = 1 AND repeat = 'none' "
+                       "AND due_at >= ? AND due_at < ? ORDER BY due_at", (pid, now_str(first), now_str(last)))
+    daily = db.query("SELECT text, due_at FROM reminders WHERE profile_id = ? AND active = 1 AND repeat = 'daily' "
+                     "ORDER BY substr(due_at, 12)", (pid,))
+    fmt = lambda ts: datetime.fromisoformat(ts).strftime("%I:%M %p").lstrip("0")
+    return {"events": [_event_json(e, now) for e in sorted(events, key=lambda e: (not e.all_day, e.start))],
+            "reminders": [{"text": r["text"], "day": r["due_at"][:10], "time": fmt(r["due_at"])} for r in one_off],
+            "daily_reminders": [{"text": r["text"], "time": fmt(r["due_at"])} for r in daily]}
 
 
 @app.get("/api/settings")
@@ -491,6 +566,7 @@ def caregiver_overview(pid: int = Depends(current_profile)) -> dict[str, Any]:
             "id": pid, "name": p["name"], "onboarded": p["onboarding_step"] >= len(ONBOARDING),
             "chat_preference": p["chat_preference"], "condition": p["condition"],
             "share_transcripts": bool(p["share_transcripts"]), "created_at": p["created_at"],
+            "town": p["town"], "country": p["country"],
         },
         "traits": personality.compute_traits(responses),
         "loneliness": personality.compute_loneliness(responses),
@@ -510,7 +586,8 @@ def caregiver_overview(pid: int = Depends(current_profile)) -> dict[str, Any]:
         "concerns": db.query("SELECT * FROM concerns WHERE profile_id = ? ORDER BY id DESC LIMIT 50", (pid,)),
         "reminders": db.query("SELECT * FROM reminders WHERE profile_id = ? AND active = 1 ORDER BY due_at", (pid,)),
         "meals": db.query("SELECT * FROM meals WHERE profile_id = ? ORDER BY id DESC LIMIT 20", (pid,)),
-        "memories": db.query("SELECT * FROM memories WHERE profile_id = ? ORDER BY id DESC LIMIT 100", (pid,)),
+        "memories": db.query("SELECT id, profile_id, kind, content, evidence, ts, embedding_model FROM memories "
+                             "WHERE profile_id = ? ORDER BY id DESC LIMIT 100", (pid,)),
     }
 
 
@@ -603,6 +680,20 @@ def caregiver_set_condition(body: Condition, pid: int = Depends(current_profile)
     return {"condition": body.condition}
 
 
+class AboutThem(BaseModel):
+    town: str | None = Field(default=None, max_length=60)
+    country: str | None = Field(default=None, max_length=60)
+
+
+@app.post("/api/caregiver/profile", dependencies=[Depends(require_pin)])
+def caregiver_set_about(body: AboutThem, pid: int = Depends(current_profile)) -> dict[str, Any]:
+    """Where they live (town level only), for weather and local lookups."""
+    town = " ".join((body.town or "").split()) or None
+    country = " ".join((body.country or "").split()) or None
+    db.update_profile(pid, town=town, country=country)
+    return {"town": town, "country": country}
+
+
 @app.get("/api/caregiver/export", dependencies=[Depends(require_pin)])
 def caregiver_export(pid: int = Depends(current_profile)) -> JSONResponse:
     data = db.dump(pid)
@@ -618,6 +709,10 @@ if settings.frontend_dir.is_dir():
     @app.get("/caregiver")
     def caregiver_page() -> FileResponse:
         return FileResponse(settings.frontend_dir / "caregiver.html")
+
+    @app.get("/calendar")
+    def calendar_page() -> FileResponse:
+        return FileResponse(settings.frontend_dir / "calendar.html")
 
     app.mount("/", StaticFiles(directory=settings.frontend_dir, html=True), name="frontend")
 

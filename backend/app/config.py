@@ -78,6 +78,24 @@ class Settings:
     db_path: Path = field(default_factory=lambda: Path(_env("DB_PATH", str(BACKEND_DIR / "data" / "companion.db"))))
     frontend_dir: Path = field(default_factory=lambda: Path(_env("FRONTEND_DIR", str(ROOT_DIR / "frontend"))))
 
+    # Memory retrieval with embeddings (a small Ollama model; works with either LLM provider).
+    # "none" falls back to keyword matching.
+    embed_provider: str = field(default_factory=lambda: _env("EMBED_PROVIDER", "ollama").lower())
+    embed_model: str = field(default_factory=lambda: _env("EMBED_MODEL", "nomic-embed-text"))
+    embed_url: str = field(default_factory=lambda: _env("EMBED_URL", "") or _env("OLLAMA_URL", "http://localhost:11434"))
+    # A memory is used only if it is similar enough to the message AND clearly more similar than the person's
+    # other memories (median + margin). Calibrated on nomic-embed-text; see memory.relevant_memories.
+    memory_min_similarity: float = field(default_factory=lambda: float(_env("MEMORY_MIN_SIMILARITY", "0.55")))
+    memory_min_margin: float = field(default_factory=lambda: float(_env("MEMORY_MIN_MARGIN", "0.08")))
+
+    # Live lookups. Search: "tavily" (hosted search API for AI apps, needs TAVILY_API_KEY), "searxng"
+    # (self-hosted, optional service in docker-compose), "mock" (canned) or "none".
+    search_provider: str = field(default_factory=lambda: _env("SEARCH_PROVIDER", "tavily").lower())
+    tavily_api_key: str = field(default_factory=lambda: _env("TAVILY_API_KEY", ""), repr=False)
+    search_url: str = field(default_factory=lambda: _env("SEARCH_URL", "http://localhost:8888"))
+    # Weather from Open-Meteo (free, no key). "none" turns it off.
+    weather_provider: str = field(default_factory=lambda: _env("WEATHER_PROVIDER", "open-meteo").lower())
+
     # "multi": several people share this device (testing); the app starts with a profile picker.
     # "single": one person per device; profile 1 is always used and the picker is never shown.
     profile_mode: str = field(default_factory=lambda: _env("PROFILE_MODE", "multi").lower())

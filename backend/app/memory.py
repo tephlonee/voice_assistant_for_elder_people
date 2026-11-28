@@ -1,9 +1,10 @@
-"""Long-term memory: short facts about one profile's user, retrieved by keyword overlap.
+"""Long-term memory: short facts about one profile's user.
 
 Core memories from onboarding (people, routine, interests) are always included in the prompt.
-Other facts are only included when they share words with what the user just said: an unrelated
-memory pushed into the prompt invites the model to bring it up out of the blue.
-Keyword retrieval is deliberately simple; swap for embeddings later if needed.
+Other facts are only included when they relate to what the user just said: an unrelated memory pushed
+into the prompt invites the model to bring it up out of the blue (that is how "Tom" kept coming back).
+Relatedness is judged by meaning, using embeddings from a small Ollama model (see embeddings.py), with
+keyword overlap as the fallback when no embedder is available.
 
 `grounded()` is the safety net for note-taking: a fact is only saved if the user's own words
 support it, so a model that copies an example or invents a detail can't write it to memory.
@@ -12,9 +13,15 @@ from __future__ import annotations
 
 import re
 from difflib import SequenceMatcher
+import logging
 from typing import Any
 
+import numpy as np
+
 from .db import Database, now_str
+from .embeddings import from_blob, to_blob
+
+log = logging.getLogger(__name__)
 
 CORE_KINDS = ("people", "routine", "interests")
 
@@ -26,6 +33,17 @@ STOPWORDS = {
     "your", "some", "could", "them", "than", "then", "very", "been", "were", "said", "each", "much", "well",
     "also", "really", "today", "yes", "yeah", "okay", "think", "going", "it's", "i'm", "don't", "user",
     "want", "let's", "right", "talk", "chat", "mentioned", "mentions", "says", "said", "told", "likes",
+    # Time words: too common to make two sentences "about the same thing" (Sunday matched Tom's visit).
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "tomorrow", "yesterday",
+    "tonight", "morning", "afternoon", "evening", "week", "weekend", "next", "last", "later", "soon",
+}
+
+# Capitalised words that are not names, so they may appear in a fact without the user saying them
+# (the model writes "Tuesday, December 1" when the user said "on Tuesday").
+NOT_NAMES = {
+    "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+    "november", "december", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "dr", "doctor", "mr", "mrs", "ms", "miss", "gp", "am", "pm", "i", "i'm", "i've", "i'll",
 }
 
 
@@ -44,7 +62,8 @@ def grounded(content: str, evidence: str | None, user_text: str, known_names: tu
     - `evidence` (the user's words the model quotes) must really appear in `user_text`
       (word for word, or at least 80% of its meaningful words).
     - Every name in `content` (a capitalised word that doesn't start the sentence) must appear in
-      `user_text`, apart from `known_names` (the user's and the assistant's names).
+      `user_text`, apart from `known_names` (the user's and the assistant's names) and words that are
+      never names (months, weekdays, titles: see NOT_NAMES).
     - `content` must share at least one meaningful word with `user_text`.
     """
     said, said_tokens = _norm(user_text), tokens(user_text)
@@ -60,7 +79,8 @@ def grounded(content: str, evidence: str | None, user_text: str, known_names: tu
     for sentence in re.split(r"[.!?]\s+", content):
         for word in re.findall(r"[A-Za-z']+", sentence)[1:]:
             w = word.removesuffix("'s")
-            if w[:1].isupper() and w.lower() not in ignore and w.lower() not in said_words:
+            if (w[:1].isupper() and w.lower() not in ignore and w.lower() not in NOT_NAMES
+                    and w.lower() not in said_words):
                 return False
     return bool((tokens(content) - ignore) & said_tokens)
 
@@ -87,18 +107,64 @@ def core_memories(db: Database, pid: int) -> list[str]:
     )]
 
 
-def relevant_memories(db: Database, pid: int, text: str, k: int = 6, include_core: bool = True) -> list[dict[str, Any]]:
-    """Facts sharing words with `text`, best match first (newest first on ties). Nothing if nothing matches.
-    Returns dicts with content, kind and ts (when it was learned)."""
-    core = [{"content": c, "kind": "core", "ts": None} for c in core_memories(db, pid)] if include_core else []
+async def backfill_embeddings(db: Database, pid: int, embedder) -> int:
+    """Embed this profile's memories that have no vector yet (new ones, or made by another model)."""
+    if embedder is None:
+        return 0
+    rows = db.query("SELECT id, content FROM memories WHERE profile_id = ? AND "
+                    "(embedding IS NULL OR embedding_model IS NOT ?)", (pid, embedder.model))
+    for i in range(0, len(rows), 32):
+        batch = rows[i:i + 32]
+        vecs = await embedder.embed_documents([r["content"] for r in batch])
+        for r, v in zip(batch, vecs):
+            db.execute("UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ?",
+                       (to_blob(v), embedder.model, r["id"]))
+    return len(rows)
+
+
+def relevant_memories(db: Database, pid: int, text: str, k: int = 6, include_core: bool = True,
+                      query_vec: np.ndarray | None = None, embed_model: str | None = None,
+                      min_similarity: float = 0.55, min_margin: float = 0.08) -> list[dict[str, Any]]:
+    """Facts related to `text`, best match first. Nothing if nothing is related.
+    Returns dicts with content, kind, ts (when it was learned) and score.
+
+    With `query_vec` (the embedded message), a memory counts as related when its cosine similarity is at
+    least `min_similarity` AND at least `min_margin` above the median similarity of this person's memories.
+    The margin matters: small embedding models give every pair of sentences some similarity (0.45-0.6), so
+    "We're playing on Sunday" scores 0.60 against "Tom is visiting on Sunday" but that is barely above the
+    rest, while a real match ("my grandson" -> Tom) stands well clear. Memories not yet embedded, or no
+    query vector, fall back to keyword overlap.
+    """
+    core = [{"content": c, "kind": "core", "ts": None, "score": None}
+            for c in core_memories(db, pid)] if include_core else []
     rows = db.query(
-        f"SELECT id, kind, content, ts FROM memories WHERE profile_id = ? "
-        f"AND kind NOT IN ({','.join('?' * len(CORE_KINDS))}) ORDER BY id DESC LIMIT 500",
+        f"SELECT id, kind, content, ts, embedding, embedding_model FROM memories WHERE profile_id = ? "
+        f"AND kind NOT IN ({','.join('?' * len(CORE_KINDS))}) ORDER BY id DESC LIMIT 1000",
         (pid, *CORE_KINDS),
     )
+    picked: list[tuple[float, int, dict[str, Any]]] = []
+    use_vectors = query_vec is not None
+    embedded = [r for r in rows if use_vectors and r["embedding"] and r["embedding_model"] == embed_model]
+    embedded_ids = {r["id"] for r in embedded}
+    if embedded:
+        sims = np.stack([from_blob(r["embedding"]) for r in embedded]) @ query_vec
+        median = float(np.median(sims))
+        for r, sim in zip(embedded, sims):
+            if sim >= min_similarity and (len(embedded) < 5 or sim - median >= min_margin):
+                picked.append((float(sim), r["id"], r))
     q = tokens(text)
-    scored = sorted(((len(q & tokens(r["content"])), r["id"], r) for r in rows), key=lambda x: x[:2], reverse=True)
-    return core + [r for score, _, r in scored if score > 0][:k]
+    for r in rows:
+        if r["id"] in embedded_ids:
+            continue
+        score = len(q & tokens(r["content"]))
+        if score:
+            picked.append((0.5 + score / 10, r["id"], r))  # keyword fallback
+    picked.sort(key=lambda x: x[:2], reverse=True)
+    out = [{"content": r["content"], "kind": r["kind"], "ts": r["ts"], "score": round(sc, 3)}
+           for sc, _, r in picked[:k]]
+    if out:
+        log.info("Memories for %r: %s", text[:60], [(m["content"][:40], m["score"]) for m in out])
+    return core + out
 
 
 def forget_last(db: Database, pid: int) -> str | None:

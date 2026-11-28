@@ -40,6 +40,18 @@
       </section>
 
       <section class="card">
+        <h2>About them</h2>
+        <form id="aboutForm" class="reminder-form">
+          <input id="aTown" placeholder="Town, e.g. Leeds" maxlength="60" aria-label="Town">
+          <input id="aCountry" placeholder="Country, e.g. United Kingdom" maxlength="60" aria-label="Country">
+          <button class="btn">Save</button>
+          <span id="aboutSaved" class="muted small" hidden>Saved</span>
+        </form>
+        <p class="muted small">Used for the weather and local questions (prices, opening times). Town only,
+          never the address. If it's empty, Ronnie asks when it's needed and explains why.</p>
+      </section>
+
+      <section class="card">
         <h2>Mood (last 14 days)</h2>
         <div id="moodChart" class="mood-chart" role="img" aria-label="Mood per day"></div>
         <div class="legend">

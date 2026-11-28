@@ -19,7 +19,7 @@ from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Any, AsyncIterator, Awaitable, Callable
 
-from . import memory, personality, reminders, safety
+from . import lookup, memory, personality, reminders, safety
 from .calendar_client import Agenda
 from .config import Settings
 from .db import Database, now_str
@@ -50,6 +50,35 @@ WHAT_DO_YOU_KNOW = re.compile(r"\bwhat do you (know|remember) about me\b", re.I)
 FORGET = re.compile(r"\bforget (that|what i (just )?said)\b", re.I)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 
+# Questionnaire items are asked by the app, not the model: the model replies normally, then one of these
+# lead-ins and the item's fixed wording are added. Fixed wording keeps the instrument the same for everyone.
+BRIDGES = {
+    "TIPI": ["Can I ask you something? I like getting to know you better.",
+             "I've been wondering something about you.",
+             "Here's something I'd love to know about you.",
+             "Can I ask you a little question about yourself?"],
+    "UCLA3": ["Can I ask you something, just so I can be a better companion?",
+              "I'd like to check in with you about something.",
+              "May I ask you something a little more personal?"],
+}
+# Not the moment for a questionnaire item: they're telling us how they feel or what they need,
+# asking something, or correcting us.
+NOT_NOW = re.compile(
+    r"\?|\b(lonely|alone|company|sad|upset|worried|scared|frightened|anxious|help|hurt|pain|ill|unwell|miss|"
+    r"want to (talk|chat)|don't want|do not want|correct|correction|i meant|that's (wrong|not)|no,)\b", re.I)
+
+# Promises the app can't keep unless the user asked for that kind of thing (see _unkept_promise).
+PROMISE = re.compile(
+    r"\bI(?:'ll|’ll| will| am going to|'m going to|’m going to)\s+(?:also\s+|definitely\s+|make sure to\s+)?"
+    r"(remind|check|look|let you know|get back|call|ring|book|schedule|text|email|message|save|note|add|set|"
+    r"keep an eye|update|arrange|order|send)\b"
+    r"|\bI(?:'ve|’ve| have)\s+(?:now\s+|also\s+)?(saved|noted|added|booked|scheduled|set|made a note|put)\b", re.I)
+ASKED_TO_SAVE = re.compile(r"\b(remind|reminder|save|note|write (it |that |this )?down|remember|appointment|"
+                           r"don't let me forget|add (it|this|that)|calendar|diary|schedule)\b", re.I)
+SAVE_WORDS = {"remind", "save", "saved", "note", "noted", "made a note", "add", "added", "set", "put",
+              "let you know", "schedule", "scheduled"}
+FILLER = "Let me have a quick look for you."
+
 # JSON schema for note-taking. With Ollama this is enforced while generating (structured outputs), so the
 # reply always has the right shape. It does not make the content true: see memory.grounded().
 EXTRACTION_SCHEMA: dict[str, Any] = {
@@ -64,11 +93,16 @@ EXTRACTION_SCHEMA: dict[str, Any] = {
             "properties": {"text": {"type": "string"}, "due_at": {"type": "string"},
                            "repeat": {"type": "string", "enum": ["none", "daily"]}},
             "required": ["text", "due_at", "repeat"]}},
+        "appointments": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"summary": {"type": "string"}, "start": {"type": "string"},
+                           "evidence": {"type": "string"}},
+            "required": ["summary", "start", "evidence"]}},
         "meals": {"type": "array", "items": {"type": "string"}},
         "mood": {"type": "string", "enum": ["positive", "neutral", "low"]},
         "questionnaire_score": {"type": ["integer", "null"]},
     },
-    "required": ["memories", "reminders", "meals", "mood"],
+    "required": ["memories", "reminders", "appointments", "meals", "mood"],
 }
 
 
@@ -92,6 +126,18 @@ def guess_name(text: str) -> str | None:
         return None
     candidate = re.split(r"[.,!?;]| and | but ", candidate)[0].strip()
     words = [w for w in candidate.split() if w.lower() not in {"please", "thanks", "thank", "you"}][:3]
+    return " ".join(w[:1].upper() + w[1:] for w in words) or None
+
+
+def guess_town(text: str) -> str | None:
+    """The town from an answer like "I live in Leeds" or just "Harrogate". None if it doesn't look like one."""
+    t = text.strip().rstrip(".!")
+    m = re.search(r"\b(?:live in|living in|i'm in|i am in|it's|it is|from|in)\s+([A-Za-z][A-Za-z' -]{1,40})", t, re.I)
+    candidate = m.group(1) if m else (t if len(t.split()) <= 3 else None)
+    if not candidate:
+        return None
+    candidate = re.split(r"[.,!?;]| and | but | near ", candidate)[0].strip()
+    words = [w for w in candidate.split() if w.lower() not in {"the", "town", "of", "city", "please", "thanks"}][:3]
     return " ".join(w[:1].upper() + w[1:] for w in words) or None
 
 
@@ -173,13 +219,16 @@ class TurnScheduler:
 
 class Companion:
     def __init__(self, db: Database, llm: LLMProvider, settings: Settings, pid: int,
-                 agenda: Agenda | None = None, scheduler: TurnScheduler | None = None):
+                 agenda: Agenda | None = None, scheduler: TurnScheduler | None = None,
+                 embedder=None, lookups: lookup.Lookups | None = None):
         self.db = db
         self.llm = llm
         self.settings = settings
         self.pid = pid  # the profile this companion talks to; every read and write is scoped to it
         self.agenda = agenda  # cached calendar (refreshed elsewhere); None = no calendar
         self.scheduler = scheduler or TurnScheduler(settings.extraction_delay_seconds)
+        self.embedder = embedder  # embeddings.OllamaEmbedder for memory retrieval; None = keyword matching
+        self.lookups = lookups    # live lookups (weather, search); None = off
 
     # ------------------------------------------------------------------ helpers
     def profile(self) -> dict[str, Any]:
@@ -282,30 +331,64 @@ class Companion:
             yield reply
             return
 
-        pending = p["pending_item"]
-        drip = None if concern else self._drip_due(p, session_id)
-        messages = self._build_messages(p, text, message_id, drip, concern)
-
         parts: list[str] = []
+
+        # A question Ronnie asked last turn to fill a gap (e.g. their town for a weather lookup).
+        earlier_question = None
+        if p["pending_field"] == "town":
+            asked_before = p["pending_query"]
+            town = guess_town(text)
+            self.update_profile(pending_field=None, pending_query=None)
+            if town:  # (if it wasn't a town after all, carry on with the conversation as normal)
+                self.update_profile(town=town)
+                earlier_question = asked_before
+            p = self.profile()
+
+        # Live lookup (weather, news, results, prices) for questions about current information.
+        lookup_text = earlier_question or text
+        req = lookup.plan_lookup(lookup_text, (self.settings.persona_name, p["name"] or ""))
+        found: lookup.LookupResult | None = None
+        if req and self.lookups:
+            if req.needs_location and not p["town"]:
+                reply = self._ask_for_town(req, text, session_id)
+                yield reply
+                return
+            parts.append(FILLER)
+            yield FILLER  # spoken while the lookup runs
+            found = await self.lookups.run(req, p["town"], p["country"])
+
+        pending = p["pending_item"]
+        drip = None if concern or found or NOT_NOW.search(text) else self._drip_due(p, session_id)
+        query_vec = await self._embed_query(text)
+        messages = self._build_messages(p, text, message_id, drip, concern, query_vec=query_vec, found=found,
+                                        lookup_question=lookup_text if found else None)
+
         buf = ""
+        allow = self._allowed_promises(text, found)
         try:
             async for delta in self.llm.stream_chat(messages):
                 buf += delta
                 sentences, buf = split_sentences(buf)
                 for s in map(clean_for_speech, sentences):
-                    if s:
+                    if s and not self._unkept_promise(s, allow):
                         parts.append(s)
                         yield s
             tail = clean_for_speech(buf)
-            if tail:
+            if tail and not self._unkept_promise(tail, allow):
                 parts.append(tail)
                 yield tail
         except Exception:
             log.exception("LLM call failed")
-            if not parts:
+            if not parts or parts == [FILLER]:
                 parts.append(LLM_ERROR)
                 yield LLM_ERROR
             drip = None
+
+        if drip:  # the questionnaire item, asked by the app in its fixed wording
+            bridges = BRIDGES[drip.instrument]
+            question = f"{bridges[self._drip_count_today(p) % len(bridges)]} {drip.phrasing}"
+            parts.append(question)
+            yield question
 
         reply = " ".join(parts)
         self._save("assistant", reply, session_id)
@@ -319,6 +402,44 @@ class Companion:
         elif pending:
             self.update_profile(pending_item=None)
         self.scheduler.queue(lambda: self._extract(message_id, text, reply, pending, messages))
+
+    def _ask_for_town(self, req: lookup.LookupRequest, text: str, session_id: str) -> str:
+        """A lookup needs their town and we don't know it: ask, and say why. The answer comes next turn."""
+        self.update_profile(pending_field="town", pending_query=text)
+        why = ("To check the weather for you" if req.kind == "weather"
+               else "To find what's near you")
+        reply = f"I'd be glad to look that up. {why}, I need to know which town you live in. Which town is it?"
+        self._save("assistant", reply, session_id)
+        return reply
+
+    async def _embed_query(self, text: str):
+        """Embed the user's message for memory retrieval; None (keyword matching) if that fails."""
+        if not self.embedder:
+            return None
+        try:
+            return await asyncio.wait_for(self.embedder.embed_query(text), 3)
+        except Exception as e:
+            log.warning("Embedding the message failed (%s); using keyword matching", e)
+            return None
+
+    @staticmethod
+    def _allowed_promises(text: str, found: lookup.LookupResult | None) -> set[str]:
+        allow: set[str] = set()
+        if ASKED_TO_SAVE.search(text):
+            allow |= SAVE_WORDS  # note-taking will save the reminder/appointment they asked for
+        if found:
+            allow |= {"look", "check"}
+        return allow
+
+    @staticmethod
+    def _unkept_promise(sentence: str, allow: set[str]) -> bool:
+        """True for a sentence promising something the app won't do ("I'll call the surgery for you")."""
+        for m in PROMISE.finditer(sentence):
+            verb = (m.group(1) or m.group(2) or "").lower()
+            if verb not in allow:
+                log.info("Dropped a promise the app can't keep: %r", sentence)
+                return True
+        return False
 
     # ------------------------------------------------------------------ onboarding
     async def _onboarding_turn(self, p: dict[str, Any], text: str) -> str:
@@ -411,8 +532,12 @@ class Companion:
             "- Only talk about things they have actually told you or that the app's notes say. Never invent "
             "people, plans, visits, appointments, weather or news. If you are not sure, say so honestly.",
             "- Offer suggestions gently and only when they fit. Never nag or lecture.",
-            "- If they clearly ask you to remind them of something, confirm what and when; the app saves it. "
-            "Never offer or promise a reminder they didn't ask for.",
+            "- The app saves reminders and appointments when they tell you about them, and shows you their "
+            "calendar in the notes. If they ask you to remember or be reminded of something, confirm what and "
+            "when. You can't do anything else (phone, book, order, check things later): never promise to; if "
+            "they ask, say kindly that you can't.",
+            "- When the notes include live lookup results, answer only from them. Otherwise you don't know "
+            "today's news, scores, prices or weather: say so rather than guess.",
             f"How to speak with {name}: {personality.tone_policy(traits, loneliness, p['condition'])}",
             f"{name}'s newest message may end with a <context> block of background notes from the app "
             "(the time, things you remember, reminders, instructions). Use them quietly; never read them out "
@@ -424,11 +549,18 @@ class Companion:
         return "\n".join(lines)
 
     def context_block(self, p: dict[str, Any], user_text: str,
-                      drip: personality.Item | None = None, concern: safety.Concern | None = None) -> str:
+                      drip: personality.Item | None = None, concern: safety.Concern | None = None,
+                      query_vec=None, found: lookup.LookupResult | None = None,
+                      lookup_question: str | None = None) -> str:
         name = p["name"] or "friend"
         now = datetime.now()
         lines = [f"Right now it is {now:%A %d %B %Y, %I:%M %p}."]
-        mems = memory.relevant_memories(self.db, self.pid, user_text, k=4, include_core=False)
+        if p["town"]:
+            lines.append(f"{name} lives in {p['town']}" + (f", {p['country']}." if p["country"] else "."))
+        mems = memory.relevant_memories(
+            self.db, self.pid, user_text, k=4, include_core=False, query_vec=query_vec,
+            embed_model=self.embedder.model if self.embedder else None,
+            min_similarity=self.settings.memory_min_similarity, min_margin=self.settings.memory_min_margin)
         if mems:
             lines.append(
                 f"Things {name} told you before that may relate to this message, with when you learned them. "
@@ -442,11 +574,18 @@ class Companion:
             lines += self.agenda.context_lines(now)
         if concern and concern.severity == "low":
             lines.append(safety.LOW_MOOD_GUIDANCE)
-        if drip:
+        if found:
+            if lookup_question and lookup_question != user_text:
+                lines.append(f'Earlier they asked: "{lookup_question}". Now that you know where they live, answer it.')
+            lines.append(found.context(lookup_question or user_text))
+        answered = personality.ITEMS.get(p["pending_item"]) if p["pending_item"] else None
+        if answered:
             lines.append(
-                "After responding to what they said, gently ask them this question in your own warm words, as a "
-                f'natural part of the conversation: "{drip.phrasing}" Do not ask any other question.'
-            )
+                f'Your last message ended by asking them: "{answered.phrasing}" This message is their answer. '
+                "Respond to it warmly in a few words, the way a friend would (not \"Got it\"), without repeating "
+                "it back, then carry on the conversation.")
+        if drip:
+            lines.append("Do not end this reply with a question: the app will ask them something straight after.")
         return "\n".join(lines)
 
     def system_prompt(self, p: dict[str, Any], user_text: str,
@@ -492,8 +631,9 @@ class Companion:
             log.warning("Cache priming failed: %s", e)
 
     def _build_messages(self, p: dict[str, Any], text: str, message_id: int,
-                        drip: personality.Item | None, concern: safety.Concern | None) -> list[Message]:
-        context = self.context_block(p, text, drip, concern)
+                        drip: personality.Item | None, concern: safety.Concern | None, query_vec=None,
+                        found: lookup.LookupResult | None = None, lookup_question: str | None = None) -> list[Message]:
+        context = self.context_block(p, text, drip, concern, query_vec, found, lookup_question)
         return [
             {"role": "system", "content": self.stable_prompt(p)},
             *({"role": h["role"], "content": h["content"]} for h in self._history(message_id)),
@@ -522,6 +662,10 @@ class Companion:
             "chit-chat, not things you already knew. Usually [].",
             '"reminders": [{"text": ..., "due_at": "YYYY-MM-DD HH:MM", "repeat": "none" or "daily"}] ONLY if '
             "they explicitly asked to be reminded. Otherwise [].",
+            '"appointments": things they say they have booked or planned for a particular day and time (doctor, '
+            'dentist, hairdresser, a visit, a class). Each {"summary": a short title like "Doctor\'s appointment", '
+            '"start": "YYYY-MM-DD HH:MM" worked out from the current date above, "evidence": the exact words from '
+            "their message}. Only if they gave a day and a time. Otherwise [].",
             '"meals": foods or drinks they say they actually ate or drank, a few words each. Otherwise [].',
             '"mood": their mood in that message: "positive", "neutral" or "low".',
         ]
@@ -531,11 +675,15 @@ class Companion:
         lines += [
             "Examples (made-up people, for format only; never copy them):",
             'Message: "Yes, that sounds nice. What do you think about it?"',
-            'JSON: {"memories": [], "reminders": [], "meals": [], "mood": "neutral"}',
+            'JSON: {"memories": [], "reminders": [], "appointments": [], "meals": [], "mood": "neutral"}',
             'Message: "I had beans on toast earlier. My neighbour Pat is driving me to the clinic on Friday."',
             'JSON: {"memories": [{"fact": "' + name + '\'s neighbour Pat is driving them to the clinic on Friday", '
             '"evidence": "My neighbour Pat is driving me to the clinic on Friday"}], "reminders": [], '
-            '"meals": ["beans on toast"], "mood": "neutral"}',
+            '"appointments": [], "meals": ["beans on toast"], "mood": "neutral"}',
+            'Message: "I\'ve got the dentist on Monday at half past ten."',
+            'JSON: {"memories": [], "reminders": [], "appointments": [{"summary": "Dentist", '
+            '"start": "<that Monday\'s date> 10:30", "evidence": "I\'ve got the dentist on Monday at half past ten"}], '
+            '"meals": [], "mood": "neutral"}',
         ]
         return "\n".join(lines)
 
@@ -551,8 +699,42 @@ class Companion:
             data = {}
         try:
             self.apply_extraction(message_id, user_text, data, item)
-        except Exception:  # e.g. the profile was deleted meanwhile
+            await self.save_appointments(data.get("appointments") or [], user_text)
+            await memory.backfill_embeddings(self.db, self.pid, self.embedder)
+        except Exception:  # e.g. the profile was deleted meanwhile, or the embedder is down
             log.exception("Saving extracted notes failed for profile %d", self.pid)
+
+    async def save_appointments(self, items: list[Any], user_text: str) -> int:
+        """Put appointments the user mentioned into their calendar (after the same grounding check as memories)."""
+        if not self.agenda or not items:
+            return 0
+        names = (self.profile()["name"] or "", self.settings.persona_name)
+        saved = 0
+        for a in items:
+            if not isinstance(a, dict):
+                continue
+            summary, evidence = str(a.get("summary", "")).strip(), a.get("evidence")
+            try:
+                start = datetime.fromisoformat(str(a.get("start", "")).strip())
+            except ValueError:
+                log.info("Rejected appointment (no usable date/time): %r", a)
+                continue
+            if not summary or start < datetime.now() - timedelta(hours=1):
+                log.info("Rejected appointment (empty or in the past): %r", a)
+                continue
+            if not memory.grounded(summary + ".", evidence if isinstance(evidence, str) else None, user_text, names):
+                log.info("Rejected appointment (not supported by what the user said): %r", a)
+                continue
+            nearby = await self.agenda.client.list_events(start - timedelta(hours=2), start + timedelta(hours=2))
+            if any(memory.tokens(e.summary) & memory.tokens(summary) for e in nearby):
+                continue  # already in the calendar
+            await self.agenda.client.insert_event(summary, start, start + timedelta(hours=1),
+                                                  description=f'They said: "{evidence}"', created_by="user")
+            log.info("Added appointment to the calendar: %s at %s", summary, start)
+            saved += 1
+        if saved:
+            await self.agenda.refresh()
+        return saved
 
     def apply_extraction(self, message_id: int, user_text: str, data: dict[str, Any],
                          item: personality.Item | None) -> None:
@@ -626,6 +808,9 @@ if __name__ == "__main__":
     ap.add_argument("--name", help="Skip onboarding and use this name")
     ap.add_argument("--condition", choices=["adaptive", "control"])
     ap.add_argument("--drip-now", action="store_true", help="Ask questionnaire items from the first turn")
+    ap.add_argument("--town", help="Set where they live (for weather/local lookups)")
+    ap.add_argument("--search", choices=["tavily", "searxng", "mock", "none"], help="Override SEARCH_PROVIDER")
+    ap.add_argument("--no-embed", action="store_true", help="Keyword memory matching instead of embeddings")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="   [%(name)s] %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -635,6 +820,10 @@ if __name__ == "__main__":
         s = dataclasses.replace(s, llm_provider=args.provider)
     if args.drip_now:
         s = dataclasses.replace(s, drip_min_user_turns=1, drip_min_gap_minutes=0, max_drip_per_day=99)
+    if args.search:
+        s = dataclasses.replace(s, search_provider=args.search)
+    if args.no_embed:
+        s = dataclasses.replace(s, embed_provider="none")
 
     def counts(db: Database, pid: int) -> dict[str, int]:
         return {t: db.one(f"SELECT COUNT(*) AS n FROM {t} WHERE profile_id = ?", (pid,))["n"]
@@ -647,13 +836,22 @@ if __name__ == "__main__":
             db.update_profile(pid, name=args.name, onboarding_step=len(ONBOARDING), chat_preference="medium")
         if args.condition:
             db.update_profile(pid, condition=args.condition)
+        if args.town:
+            db.update_profile(pid, town=args.town)
         try:
             llm = make_provider(s)
         except RuntimeError as e:
             sys.exit(str(e))
         agenda = Agenda(make_calendar(dataclasses.replace(s, calendar_mock_latency=0), db, pid))
         await agenda.refresh()
-        c = Companion(db, llm, s, pid, agenda)
+        from .embeddings import make_embedder
+        embedder = make_embedder(s)
+        try:
+            await memory.backfill_embeddings(db, pid, embedder)
+        except Exception as e:
+            print(f"[embeddings unavailable ({e}); using keyword matching]")
+            embedder = None
+        c = Companion(db, llm, s, pid, agenda, embedder=embedder, lookups=lookup.make_lookups(s))
         print(f"[{s.llm_provider}: {s.active_model} | profile {pid} | condition: {c.profile()['condition']} | "
               f"db: {args.db}]")
         print("[commands: /profile /prompt /memories /calendar /quit]\n")

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>My Calendar</title>
+  <meta name="theme-color" content="#1d4e5c">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="calendar.css">
+</head>
+<body class="calendar-page">
+  <header class="topbar">
+    <a id="backLink" class="text-btn back-link" href="/">← Back</a>
+    <h1 id="monthTitle" class="month-title">Calendar</h1>
+    <div class="topbar-actions">
+      <button id="prevBtn" class="text-btn" aria-label="Previous month">◀</button>
+      <button id="todayBtn" class="text-btn">Today</button>
+      <button id="nextBtn" class="text-btn" aria-label="Next month">▶</button>
+    </div>
+  </header>
+
+  <main class="cal-layout">
+    <p id="calMessage" class="cal-message" hidden></p>
+    <div class="cal-grid" id="calGrid" role="grid" aria-labelledby="monthTitle"></div>
+
+    <section class="day-panel" aria-live="polite">
+      <h2 id="dayTitle"></h2>
+      <ul id="dayList" class="today-list"></ul>
+      <p id="dailyNote" class="hint" hidden></p>
+    </section>
+  </main>
+
+  <script src="calendar.js"></script>
+</body>
+</html>

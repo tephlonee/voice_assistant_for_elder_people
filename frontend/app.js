@@ -416,23 +416,51 @@ function minutesOf(label) {  // "2:30 PM" -> 870; "All day" sorts first
   return ((+m[1] % 12) + (m[3].toUpperCase() === "PM" ? 12 : 0)) * 60 + +m[2];
 }
 
+// The sidebar: today's reminders plus the next few appointments, grouped by day.
 async function loadToday() {
   try {
     if (profileMode === "multi" && profileId == null) return;
-    const res = await fetch(withProfile("/api/today"));
-    const { reminders, events = [] } = await res.json();
-    const items = [
-      ...reminders.map((r) => ({ time: r.time, text: r.text, done: r.done, kind: "reminder" })),
-      ...events.map((e) => ({ time: e.time, text: e.summary, where: e.location, done: e.done, kind: "event" })),
-    ].sort((a, b) => minutesOf(a.time) - minutesOf(b.time));
-    const list = $("todayList");
-    list.replaceChildren();
-    if (!items.length) {
-      const li = document.createElement("li");
-      li.className = "empty";
-      li.textContent = `Nothing planned. Ask ${cfg.persona} to remind you of something!`;
-      list.appendChild(li);
+    $("calendarLink").href = withProfile("/calendar");
+    const res = await fetch(withProfile("/api/today?upcoming=5"));
+    const { reminders, upcoming = [] } = await res.json();
+    const todayKey = new Date().toLocaleDateString("en-CA");  // YYYY-MM-DD in local time
+    const groups = new Map([["Today", []]]);
+    for (const r of reminders) {
+      groups.get("Today").push({ time: r.time, text: r.text, done: r.done, kind: "reminder" });
     }
+    for (const e of upcoming) {
+      const label = e.day === todayKey ? "Today" : e.day_label;
+      if (!groups.has(label)) groups.set(label, []);
+      groups.get(label).push({ time: e.time, text: e.summary, where: e.location, done: e.done, kind: "event" });
+    }
+    const box = $("todayList");
+    box.replaceChildren();
+    for (const [label, items] of groups) {
+      items.sort((a, b) => minutesOf(a.time) - minutesOf(b.time));
+      const h = document.createElement("h3");
+      h.className = "agenda-day";
+      h.textContent = label;
+      const list = document.createElement("ul");
+      list.className = "today-list";
+      if (!items.length) {
+        const li = document.createElement("li");
+        li.className = "empty";
+        li.textContent = "Nothing else today.";
+        list.appendChild(li);
+      }
+      box.append(h, list);
+      renderItems(list, items);
+    }
+    if (!upcoming.length && !reminders.length) {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.textContent = `Nothing coming up. Tell ${cfg.persona} about an appointment and it'll appear here.`;
+      box.appendChild(p);
+    }
+  } catch { /* offline; try again later */ }
+}
+
+function renderItems(list, items) {
     for (const r of items) {
       const li = document.createElement("li");
       li.className = [r.kind, r.done ? "done" : ""].join(" ").trim();
@@ -451,7 +479,6 @@ async function loadToday() {
       li.append(time, what);
       list.appendChild(li);
     }
-  } catch { /* offline; try again later */ }
 }
 setInterval(loadToday, 60000);
 

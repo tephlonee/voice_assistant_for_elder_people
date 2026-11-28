@@ -83,6 +83,8 @@ async function load() {
     ? `Using the companion since ${fmt(p.created_at)}`
     : "Still getting started (introduction not finished yet)";
   $("condition").value = p.condition;
+  $("aTown").value = p.town || "";
+  $("aCountry").value = p.country || "";
 
   renderConcerns(data.concerns);
   renderMood(data.mood_by_day);
@@ -265,6 +267,16 @@ $("reminderForm").addEventListener("submit", async (e) => {
   });
   e.target.reset();
   load();
+});
+
+$("aboutForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  await api("/api/caregiver/profile", {
+    method: "POST",
+    body: JSON.stringify({ town: $("aTown").value.trim(), country: $("aCountry").value.trim() }),
+  });
+  $("aboutSaved").hidden = false;
+  setTimeout(() => { $("aboutSaved").hidden = true; }, 2000);
 });
 
 $("condition").addEventListener("change", async (e) => {

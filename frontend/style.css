@@ -121,6 +121,9 @@ button { font: inherit; cursor: pointer; }
 .banner p { margin: 0; }
 
 .today h2 { margin: 0 0 10px; }
+.agenda-day { font-size: 1rem; margin: 16px 0 8px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.agenda-day:first-child { margin-top: 0; }
+.calendar-link { display: flex; align-items: center; justify-content: center; margin-top: 16px; text-decoration: none; }
 .today-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .today-list li {
   background: var(--surface); border: 2px solid var(--border); border-radius: 14px;

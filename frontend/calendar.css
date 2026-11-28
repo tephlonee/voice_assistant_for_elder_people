@@ -1,0 +1,57 @@
+/* Full calendar page (calendar.html). Colours and sizes come from style.css. */
+.calendar-page .topbar { gap: 12px; flex-wrap: wrap; }
+.back-link { text-decoration: none; display: inline-flex; align-items: center; }
+.month-title { margin: 0; font-size: 1.5rem; flex: 1; text-align: center; min-width: 8em; }
+
+.cal-layout { max-width: 1200px; margin: 0 auto; padding: 0 16px 32px; display: grid; gap: 20px; }
+.cal-message {
+  background: var(--banner); border: 2px solid var(--banner-border); border-radius: 14px; padding: 14px 18px; margin: 0;
+}
+
+.cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+.cal-weekday { text-align: center; font-weight: 700; color: var(--muted); font-size: .85rem; padding: 4px 0; }
+
+.cal-day {
+  min-height: 7.5em; padding: 8px; border-radius: 12px; border: 2px solid var(--border);
+  background: var(--surface); color: var(--text); font: inherit; font-size: .8rem;
+  display: flex; flex-direction: column; align-items: stretch; gap: 4px; text-align: left; cursor: pointer;
+  overflow: hidden;
+}
+.cal-day.other-month { opacity: .45; }
+.cal-day.past .cal-num { color: var(--muted); }
+.cal-day.today { border-color: var(--primary); border-width: 3px; }
+.cal-day.today .cal-num { background: var(--primary); color: var(--primary-text); border-radius: 99px; padding: 0 .45em; }
+.cal-day[aria-selected="true"] { outline: 4px solid var(--accent); outline-offset: 1px; }
+.cal-num { font-weight: 700; font-size: 1.1rem; align-self: flex-start; }
+
+.cal-chip {
+  display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface)); border-left: 4px solid var(--accent);
+  border-radius: 6px; padding: 2px 6px; font-size: .78rem;
+}
+.cal-chip.mine { border-left-color: var(--primary); background: color-mix(in srgb, var(--primary) 14%, var(--surface)); }
+.cal-more { color: var(--muted); font-size: .75rem; }
+.cal-count { display: none; }
+
+.day-panel { background: var(--surface); border: 2px solid var(--border); border-radius: 16px; padding: 18px; }
+.day-panel h2 { margin: 0 0 12px; }
+.today-list li.mine { border-left: 6px solid var(--primary); }
+.today-list .tag { display: block; color: var(--muted); font-size: .85em; }
+
+/* Phones: no room for titles in the grid, so show a count; the day panel has the details. */
+@media (max-width: 700px) {
+  .cal-grid { gap: 3px; }
+  .cal-day { min-height: 3.6em; padding: 4px; align-items: center; text-align: center; }
+  .cal-num { align-self: center; font-size: 1rem; }
+  .cal-chip, .cal-more { display: none; }
+  .cal-count {
+    display: inline-block; min-width: 1.6em; border-radius: 99px; background: var(--accent);
+    color: #fff; font-weight: 700; font-size: .75rem; padding: 0 .3em;
+  }
+  .cal-weekday { font-size: .75rem; }
+}
+
+@media (min-width: 1000px) {
+  .cal-layout { grid-template-columns: 1fr 340px; align-items: start; }
+  .cal-message { grid-column: 1 / -1; }
+}

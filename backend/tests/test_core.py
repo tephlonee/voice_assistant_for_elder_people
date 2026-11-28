@@ -8,7 +8,7 @@ import pytest
 from app import memory, personality, reminders, safety
 from app.config import Settings
 from app.db import Database, now_str
-from app.engine import ONBOARDING, Companion, classify_chat_preference, guess_name, split_sentences
+from app.engine import BRIDGES, ONBOARDING, Companion, classify_chat_preference, guess_name, split_sentences
 
 
 class FakeLLM:
@@ -189,15 +189,21 @@ async def test_drip_question_asked_then_scored(db):
                         "questionnaire_score": 6})
     c = Companion(db, llm, Settings(), PID)
     await onboard(c, "s1")
-    for t in ["Hello", "I had soup. Please remind me to call Sue", "It was nice"]:
+    for t in ["Hello", "I had soup. Please remind me to call Sue"]:
         await collect(c.respond("s2", t))
+    sentences = await collect(c.respond("s2", "It was nice"))
     await c.drain()
-    # third user turn in the session -> drip question injected into the system prompt
+    # third user turn in the session -> the app adds the item in its fixed wording after the model's reply
     assert "tipi1" == db.profile(PID)["pending_item"]
+    item = personality.ITEMS["tipi1"]
+    assert sentences[-1].endswith(item.phrasing)
+    assert sentences[-1].removesuffix(item.phrasing).strip() in BRIDGES["TIPI"]
+    assert sentences[0].startswith("That sounds lovely")  # the model's own reply comes first
     last_call = llm.stream_calls[-1]
-    assert "gently ask them this question" in last_call[-1]["content"]  # per-turn <context> on user msg
-    assert "gently ask" not in last_call[0]["content"]  # system prompt stays stable (prompt cache)
+    assert "Do not end this reply with a question" in last_call[-1]["content"]  # per-turn <context>
+    assert "Do not end" not in last_call[0]["content"]  # system prompt stays stable (prompt cache)
     await collect(c.respond("s2", "Oh yes, I love having people round"))
+    assert "This message is their answer" in llm.stream_calls[-1][-1]["content"]
     await c.drain()
     resp = db.one("SELECT * FROM questionnaire_responses")
     assert resp["item_id"] == "tipi1" and resp["score"] == 6
