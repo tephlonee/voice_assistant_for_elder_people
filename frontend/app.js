@@ -417,11 +417,13 @@ function minutesOf(label) {  // "2:30 PM" -> 870; "All day" sorts first
 }
 
 // The sidebar: today's reminders plus the next few appointments, grouped by day.
+// Returns true when the list was updated, false when it couldn't be loaded.
 async function loadToday() {
   try {
-    if (profileMode === "multi" && profileId == null) return;
+    if (profileMode === "multi" && profileId == null) return false;
     $("calendarLink").href = withProfile("/calendar");
     const res = await fetch(withProfile("/api/today?upcoming=5"));
+    if (!res.ok) return false;
     const { reminders, upcoming = [] } = await res.json();
     const todayKey = new Date().toLocaleDateString("en-CA");  // YYYY-MM-DD in local time
     const groups = new Map([["Today", []]]);
@@ -457,8 +459,20 @@ async function loadToday() {
       p.textContent = `Nothing coming up. Tell ${cfg.persona} about an appointment and it'll appear here.`;
       box.appendChild(p);
     }
-  } catch { /* offline; try again later */ }
+    return true;
+  } catch { return false; /* offline; try again later */ }
 }
+
+// The "Refresh" button next to the calendar: reload now and say whether it worked.
+$("refreshCalendar").addEventListener("click", async () => {
+  const btn = $("refreshCalendar");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "Refreshing…";
+  const ok = await loadToday();
+  btn.textContent = ok ? "Updated ✓" : "Couldn't refresh";
+  setTimeout(() => { btn.textContent = "↻ Refresh"; btn.disabled = false; }, 2000);
+});
 
 function renderItems(list, items) {
     for (const r of items) {
@@ -469,7 +483,10 @@ function renderItems(list, items) {
       time.textContent = r.time;
       const what = document.createElement("span");
       what.className = "what";
-      what.textContent = r.text;
+      const whatText = document.createElement("span");
+      whatText.className = "what-text";
+      whatText.textContent = r.text;
+      what.append(whatText);
       if (r.where && r.where !== "home") {
         const where = document.createElement("span");
         where.className = "where";
@@ -477,9 +494,16 @@ function renderItems(list, items) {
         what.append(where);
       }
       li.append(time, what);
+      li.title = [r.time, r.text, r.where && r.where !== "home" ? r.where : ""].filter(Boolean).join(" · ");
       list.appendChild(li);
     }
 }
+
+// Tap a sidebar item to show its full text (touch screens have no hover).
+$("todayList").addEventListener("click", (e) => {
+  const li = e.target.closest("li");
+  if (li && !li.classList.contains("empty")) li.classList.toggle("expanded");
+});
 setInterval(loadToday, 60000);
 
 // ------------------------------------------------------------------ settings

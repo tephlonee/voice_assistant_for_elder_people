@@ -31,6 +31,10 @@ RUN python -m piper.download_voices ${PIPER_VOICE_NAME} --download-dir /srv/mode
 ARG WHISPER_MODEL=base.en
 RUN python -c "from faster_whisper import WhisperModel; WhisperModel('${WHISPER_MODEL}', device='cpu', compute_type='int8', download_root='/srv/models/whisper')"
 
+# Metrics (metrics.py) go in their own volume so Grafana can read them without the main database.
+# Made here, owned by the app user, so a new volume starts with the right owner.
+RUN mkdir -p /srv/metrics
+
 COPY --chown=app:app app ./app
 
 ENV PIPER_VOICE=/srv/models/piper/${PIPER_VOICE_NAME}.onnx \

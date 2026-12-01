@@ -23,7 +23,12 @@ services:
     restart: unless-stopped
 
   backend:
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        # The Whisper model is downloaded into the image at build time (the container runs offline).
+        # Changing it needs a rebuild: docker compose up -d --build
+        WHISPER_MODEL: ${WHISPER_MODEL:-small.en}
     image: elderly-companion-backend:latest
     # No published port: only reachable through the frontend proxy.
     # Live editing: --reload restarts the server whenever a file in ./backend/app changes.
@@ -64,11 +69,21 @@ services:
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
       SEARCH_URL: http://search:8080
       WEATHER_PROVIDER: ${WEATHER_PROVIDER:-open-meteo}
+      WHISPER_MODEL: ${WHISPER_MODEL:-small.en}
+      LOOKUP_PLANNER: ${LOOKUP_PLANNER:-llm}
+      # Observability (backend/app/metrics.py). Prices are USD per million tokens; 0 = cost not tracked.
+      METRICS_DB: /srv/metrics/metrics.db
+      METRICS_DAYS: ${METRICS_DAYS:-90}
+      LLM_PRICE_INPUT: ${LLM_PRICE_INPUT:-0}
+      LLM_PRICE_CACHED: ${LLM_PRICE_CACHED:-0}
+      LLM_PRICE_OUTPUT: ${LLM_PRICE_OUTPUT:-0}
     extra_hosts:
       # Reach Ollama on the host (automatic on Docker Desktop, needed on Linux).
       - "host.docker.internal:host-gateway"
     volumes:
       - companion-data:/srv/data
+      # Metrics only (numbers, no conversation text), kept apart so Grafana never sees the main database.
+      - metrics-data:/srv/metrics
       # Live editing: the container runs the code in ./backend/app directly.
       # (Changes to requirements.txt or the Dockerfile still need: docker compose up -d --build)
       - ./backend/app:/srv/backend/app
@@ -87,5 +102,27 @@ services:
       - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
     restart: unless-stopped
 
+  grafana:
+    # Optional dashboard for the metrics, only started with: docker compose --profile monitoring up -d
+    # Then open http://localhost:3000 (user admin, password GRAFANA_PASSWORD from .env).
+    profiles: ["monitoring"]
+    image: grafana/grafana:11.6.0
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-change-me}
+      GF_INSTALL_PLUGINS: frser-sqlite-datasource 3.5.0
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/ronnie.json
+    volumes:
+      - metrics-data:/metrics:ro
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    restart: unless-stopped
+
 volumes:
   companion-data:
+  metrics-data:
+  grafana-data:

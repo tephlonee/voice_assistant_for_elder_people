@@ -1,8 +1,8 @@
 """Live lookups: current information the model can't know (weather, news, football results, prices).
 
-Small models are unreliable at native tool calling, so instead of letting the model call tools, the
-engine decides up front (plan_lookup: keyword rules), fetches, and puts a few short results into the
-prompt's <context> block with the instruction to answer only from them.
+The engine decides up front what to look up (agent.plan: one LLM call that resolves "today" and
+follow-ups into real dates; plan_lookup below: keyword rules, the fallback), fetches, and puts a few
+short, dated results into the prompt's <context> block with the instruction to answer only from them.
 
 Providers
 - Weather: Open-Meteo (https://open-meteo.com), free, no API key. The town is geocoded with its
@@ -21,9 +21,13 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
 import httpx
+
+from . import metrics
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +58,13 @@ class LookupRequest:
     query: str              # what to search for (topic only)
     needs_location: bool    # weather and local questions need the user's town
     news: bool = False      # news/sports: search news sites (recent first), not the general web
+    queries: tuple[str, ...] = ()   # 1-2 searches run together (default: just `query`)
+    date_from: date | None = None   # the day(s) the question is about
+    date_to: date | None = None
+
+    @property
+    def all_queries(self) -> tuple[str, ...]:
+        return self.queries or (self.query,)
 
 
 @dataclass
@@ -63,15 +74,47 @@ class LookupResult:
     lines: list[str] = field(default_factory=list)   # short, ready for the prompt
     sources: list[str] = field(default_factory=list)
     error: str = ""
+    date_from: date | None = None   # the day(s) the question was about (copied from the request)
+    date_to: date | None = None
+    queries: tuple[str, ...] = ()
 
-    def context(self, question: str) -> str:
+    def context(self, question: str, today: date | None = None) -> str:
         if not self.ok:
             return (f'You tried to look up "{question}" but the lookup failed ({self.error}). Tell them kindly '
-                    "that you couldn't check just now. Don't guess.")
-        return ("Live lookup results for their question (fetched just now). Answer only from these; mention the "
-                "source in a few words; if they don't answer the question, say you couldn't find it. Results can "
-                "be out of date: compare any dates with today's date, and never call something past \"next\":\n"
-                + "\n".join(f"- {line}" for line in self.lines))
+                    "that you couldn't check just now and that they can ask you again in a little while. "
+                    "Don't guess.")
+        today = today or date.today()
+        lines = [f'Live lookup results for their question "{question}" (searched just now). Answer only from '
+                 "these, and mention the source in a few words."]
+        if self.kind == "search":
+            if self.date_from:
+                when = _day(self.date_from, today)
+                if self.date_to and self.date_to != self.date_from:
+                    when += f" to {_day(self.date_to, today)}"
+                lines.append(f"They are asking about {when}.")
+            lines.append(
+                "Each result shows the date it was published, if known. Check dates against today's date: a page "
+                "published before the day they ask about that says \"today\", \"tonight\" or \"next\" is about an "
+                "earlier day, so it does not answer the question. An undated result can't confirm a date. If the "
+                "results don't confirm the answer, say so plainly, then say what they do show (for example the "
+                "most recent result and the next fixture with its date).")
+        return "\n".join(lines) + "\n" + "\n".join(f"- {line}" for line in self.lines)
+
+    def merged_with(self, other: "LookupResult") -> "LookupResult":
+        """This result plus a follow-up search's (other first: it was searched to fill the gap)."""
+        if not other.ok:
+            return self
+        if not self.ok:
+            return other
+        lines = other.lines + [x for x in self.lines if x not in other.lines]
+        return LookupResult(self.kind, True, lines[:6], other.sources + self.sources, "",
+                            self.date_from, self.date_to, self.queries + other.queries)
+
+
+def _day(d: date, today: date) -> str:
+    """'today, Tuesday 1 December 2026' / 'Wednesday 2 December 2026'."""
+    rel = {0: "today, ", 1: "tomorrow, ", -1: "yesterday, "}.get((d - today).days, "")
+    return f"{rel}{d:%A} {d.day} {d:%B %Y}"
 
 
 def plan_lookup(text: str, ignore_words: tuple[str, ...] = ()) -> LookupRequest | None:
@@ -121,16 +164,30 @@ def news_topic(query: str) -> str:
 
 
 class SearchProvider(Protocol):
-    async def search(self, query: str, news: bool = False) -> list[dict[str, str]]: ...
+    async def search(self, query: str, news: bool = False, date_from: date | None = None,
+                     date_to: date | None = None, country: str | None = None) -> list[dict[str, str]]: ...
+
+
+def _time_range(date_from: date | None, today: date) -> str | None:
+    """A recency window ("day", "week"...) that covers pages written about `date_from`."""
+    if not date_from:
+        return None
+    gap = abs((today - date_from).days)
+    return "day" if gap == 0 else "week" if gap <= 6 else "month" if gap <= 30 else "year"
 
 
 class SearxngSearch:
     def __init__(self, base_url: str, timeout: float = 8.0):
         self._client = httpx.AsyncClient(base_url=base_url, timeout=timeout)
 
-    async def search(self, query: str, news: bool = False) -> list[dict[str, str]]:
+    async def search(self, query: str, news: bool = False, date_from: date | None = None,
+                     date_to: date | None = None, country: str | None = None) -> list[dict[str, str]]:
         # News questions: news sites from the past week first (general web results rarely contain a score).
-        attempts = [{"categories": "news", "time_range": "week"}, {"categories": "news"}, {}] if news else [{}]
+        window = _time_range(date_from, date.today())
+        if news:
+            attempts = [{"categories": "news", "time_range": window or "week"}, {"categories": "news"}, {}]
+        else:
+            attempts = [{"time_range": window}, {}] if window else [{}]
         results: list[dict] = []
         for extra in attempts:
             r = await self._client.get("/search", params={"q": query, "format": "json", "language": "en",
@@ -149,6 +206,17 @@ class SearxngSearch:
         await self._client.aclose()
 
 
+# Common ways people name their country -> the name Tavily's `country` option expects.
+TAVILY_COUNTRIES = {
+    **{k: "united kingdom" for k in ("uk", "u.k.", "united kingdom", "great britain", "britain", "gb", "england",
+                                     "scotland", "wales", "northern ireland")},
+    **{k: "united states" for k in ("us", "u.s.", "usa", "united states", "united states of america", "america")},
+    **{k: k for k in ("ireland", "canada", "australia", "new zealand", "nigeria", "ghana", "kenya", "south africa",
+                      "india", "pakistan", "jamaica", "france", "germany", "spain", "italy", "netherlands", "sweden",
+                      "norway", "denmark", "finland", "poland", "portugal", "belgium", "switzerland")},
+}
+
+
 class TavilySearch:
     """https://docs.tavily.com: POST /search with a bearer key."""
 
@@ -158,22 +226,40 @@ class TavilySearch:
         self._client = httpx.AsyncClient(base_url="https://api.tavily.com", timeout=timeout,
                                          headers={"Authorization": f"Bearer {api_key}"})
 
-    async def search(self, query: str, news: bool = False) -> list[dict[str, str]]:
-        body: dict[str, Any] = {"query": query, "search_depth": "basic", "max_results": 5, "include_answer": "basic"}
+    async def search(self, query: str, news: bool = False, date_from: date | None = None,
+                     date_to: date | None = None, country: str | None = None) -> list[dict[str, str]]:
+        # No include_answer: Tavily's one-line summary has no date and can come from a stale page (it once
+        # called a match four days old "today"). Only real results, with their publication dates, are used.
+        body: dict[str, Any] = {"query": query, "search_depth": "basic", "max_results": 6}
+        today = date.today()
         if news:
-            body |= {"topic": "news", "time_range": "week"}
+            body["topic"] = "news"
+        if date_from:
+            # Pages about a day are published around it: previews up to a week before, reports a few days
+            # after. Never later than today: nothing is published in the future.
+            start = min(date_from - timedelta(days=7), today)
+            end = min((date_to or date_from) + timedelta(days=3), today)
+            body |= {"start_date": start.isoformat(), "end_date": max(start, end).isoformat()}
+        elif news:
+            body["time_range"] = "week"
+        tavily_country = TAVILY_COUNTRIES.get((country or "").strip().lower())
+        if tavily_country and not news:  # Tavily's country boost only applies to general search
+            body["country"] = tavily_country
         r = await self._client.post("/search", json=body)
+        if r.status_code == 400 and {"start_date", "country"} & body.keys():
+            log.warning("Tavily rejected the request (%s); retrying without dates/country", r.text[:200])
+            for k in ("start_date", "end_date", "country"):
+                body.pop(k, None)
+            r = await self._client.post("/search", json=body)
         r.raise_for_status()
         data = r.json()
         out = []
-        if data.get("answer"):  # Tavily's own one-line summary of the results
-            out.append({"title": "Summary", "snippet": data["answer"][:300], "url": "https://tavily.com", "date": ""})
-        for item in data.get("results", [])[:5]:
+        for item in data.get("results", [])[:6]:
             snippet = clean_snippet(item.get("content") or "")
-            if not snippet:
+            if not snippet or _site(item.get("url", "")) == "tavily.com":  # no text, or Tavily's company cards
                 continue
-            out.append({"title": clean_snippet(item.get("title", "")), "snippet": snippet[:220],
-                        "url": item.get("url", ""), "date": (item.get("published_date") or "")[:16]})
+            out.append({"title": clean_snippet(item.get("title", ""), min_length=1) or _site(item.get("url", "")), "snippet": snippet[:220],
+                        "url": item.get("url", ""), "date": item.get("published_date") or ""})
         return out
 
     async def aclose(self) -> None:
@@ -183,7 +269,8 @@ class TavilySearch:
 class MockSearch:
     """Canned results, so the lookup flow works in tests and without the search service."""
 
-    async def search(self, query: str, news: bool = False) -> list[dict[str, str]]:
+    async def search(self, query: str, news: bool = False, date_from: date | None = None,
+                     date_to: date | None = None, country: str | None = None) -> list[dict[str, str]]:
         return [{"title": f"Example result about {query}", "snippet": f"This is a made-up result for “{query}”.",
                  "url": "https://example.org/mock", "date": ""}]
 
@@ -226,7 +313,7 @@ class OpenMeteoWeather:
             raise LookupError(f"couldn't find a place called {town}")
         lat, lon, label = place
         r = await self._client.get("https://api.open-meteo.com/v1/forecast", params={
-            "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 2,
+            "latitude": lat, "longitude": lon, "timezone": "auto", "forecast_days": 3,
             "current": "temperature_2m,weather_code,wind_speed_10m",
             "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"})
         r.raise_for_status()
@@ -234,7 +321,9 @@ class OpenMeteoWeather:
         cur, day = d["current"], d["daily"]
         lines = [f"Weather in {label} right now: {round(cur['temperature_2m'])}°C, "
                  f"{WEATHER_WORDS.get(cur['weather_code'], 'mixed')}, wind {round(cur['wind_speed_10m'])} km/h."]
-        for i, name in enumerate(("Today", "Tomorrow")):
+        for i, iso in enumerate(day["time"][:3]):
+            d = date.fromisoformat(iso)
+            name = ("Today", "Tomorrow")[i] + f" ({d:%A})" if i < 2 else f"{d:%A}"
             lines.append(f"{name}: {round(day['temperature_2m_min'][i])} to {round(day['temperature_2m_max'][i])}°C, "
                          f"{WEATHER_WORDS.get(day['weather_code'][i], 'mixed')}, "
                          f"chance of rain {day['precipitation_probability_max'][i]}%.")
@@ -253,28 +342,45 @@ class Lookups:
         self.timeout = timeout
 
     async def run(self, req: LookupRequest, town: str | None = None, country: str | None = None) -> LookupResult:
+        sw = metrics.Stopwatch()
         try:
-            return await asyncio.wait_for(self._run(req, town, country), self.timeout)
+            res = await asyncio.wait_for(self._run(req, town, country), self.timeout)
         except Exception as e:  # network down, service missing, timeout...
-            log.warning("Lookup failed (%s %r): %s", req.kind, req.query, e)
-            return LookupResult(req.kind, False, error="the service didn't answer" if isinstance(
+            log.warning("Lookup failed (%s %r): %s", req.kind, req.all_queries, e)
+            res = LookupResult(req.kind, False, error="the service didn't answer" if isinstance(
                 e, (asyncio.TimeoutError, httpx.HTTPError)) else str(e))
+        res.date_from, res.date_to, res.queries = req.date_from, req.date_to, req.all_queries
+        metrics.record("lookup", purpose=req.kind, ms=sw.ms, ok=res.ok,
+                       extra={"results": len(res.lines), "queries": len(req.all_queries) if req.kind == "search" else 0,
+                              "dated": req.date_from is not None})
+        return res
 
     async def _run(self, req: LookupRequest, town: str | None, country: str | None) -> LookupResult:
         if req.kind == "weather":
             if not self.weather:
                 return LookupResult("weather", False, error="weather lookups are switched off")
-            return LookupResult("weather", True, await self.weather.forecast(town or "", country))
+            # The planner names the place (anywhere: "Los Angeles"); the keyword fallback means "where they live".
+            named = req.query if req.query and req.query.lower() != "weather" else None
+            place = named or town or ""
+            home = not named or (town or "").lower() == named.lower()
+            return LookupResult("weather", True, await self.weather.forecast(place, country if home else None))
         if not self.search_provider:
             return LookupResult("search", False, error="search is switched off")
-        query = f"{req.query} {town}" if req.needs_location and town else req.query
-        results = await self.search_provider.search(query, news=req.news)
-        if not results:
+        queries = [f"{q} {town}" if req.needs_location and town and town.lower() not in q.lower() else q
+                   for q in req.all_queries[:2]]
+        # The first query is precise (news sites, pages from around the day asked about); a second one is broad
+        # (the whole web, any date), because fixture lists and opening times live on undated club/shop pages.
+        # The reply still has to check the dates (see LookupResult.context).
+        batches = await asyncio.gather(*(self.search_provider.search(
+            q, news=req.news and i == 0, date_from=req.date_from if i == 0 else None,
+            date_to=req.date_to if i == 0 else None, country=country) for i, q in enumerate(queries)))
+        for q, b in zip(queries, batches):
+            log.info("Search %r -> %d results", q, len(b))
+        top = merge_results(list(batches), keep=4)
+        if not top:
             return LookupResult("search", False, error="no results")
-        top = results[:4] if results[0]["title"] == "Summary" else results[:3]  # summary + 3 results
-        lines = [f"{r['title']}: {r['snippet']}" + (f" ({r['date']})" if r.get("date") else "")
-                 + f" [{_site(r['url'])}]" for r in top]
-        log.info("Search %r -> %d results", query, len(results))
+        lines = [f"{r['title']}: {r['snippet']} (published {published(r.get('date'))}) [{_site(r['url'])}]"
+                 for r in top]
         return LookupResult("search", True, lines, [r["url"] for r in top])
 
     async def aclose(self) -> None:
@@ -283,17 +389,49 @@ class Lookups:
                 await p.aclose()
 
 
+def merge_results(batches: list[list[dict[str, str]]], keep: int = 4) -> list[dict[str, str]]:
+    """Interleave the searches' results (each search's best first), drop repeated pages, then put dated
+    results newest first: for "is X playing today" the newest page is the most likely to be right."""
+    seen: set[str] = set()
+    merged: list[dict[str, str]] = []
+    for i in range(max((len(b) for b in batches), default=0)):
+        for b in batches:
+            if i < len(b) and b[i].get("url") not in seen:
+                seen.add(b[i].get("url", ""))
+                merged.append(b[i])
+    return sorted(merged[:keep], key=lambda r: _as_datetime(r.get("date")) or datetime.min, reverse=True)
+
+
+def _as_datetime(value: str | None) -> datetime | None:
+    """Tavily dates look like 'Sat, 28 Nov 2026 15:04:00 GMT', SearXNG's like '2026-11-28T15:04:00'."""
+    if not value:
+        return None
+    try:
+        return parsedate_to_datetime(value).replace(tzinfo=None)
+    except (TypeError, ValueError, IndexError):
+        pass
+    try:
+        return datetime.fromisoformat(value.strip()[:19])
+    except ValueError:
+        return None
+
+
+def published(value: str | None) -> str:
+    d = _as_datetime(value)
+    return f"{d:%a} {d.day} {d:%B %Y}" if d else "date unknown"
+
+
 _JUNK = re.compile(r"javascript is disabled|verify that you're not a robot|enable cookies|access denied|"
                    r"captcha|subscribe to continue", re.I)
 
 
-def clean_snippet(text: str) -> str:
+def clean_snippet(text: str, min_length: int = 15) -> str:
     """Page text as plain words: no HTML entities or tags, markdown marks, or bot-check pages."""
     import html
     t = html.unescape(html.unescape(text))
     t = re.sub(r"<[^>]+>|[#*_`|>]+|\[|\]\([^)]*\)", " ", t)
     t = " ".join(t.split())
-    return "" if _JUNK.search(t) or len(t) < 15 else t
+    return "" if _JUNK.search(t) or len(t) < min_length else t
 
 
 def _site(url: str) -> str:

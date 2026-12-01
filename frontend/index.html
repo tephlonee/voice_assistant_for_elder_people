@@ -19,10 +19,10 @@
   </div>
 
   <header class="topbar">
-    <div>
-      <div id="clock" class="clock"></div>
-      <div id="date" class="date"></div>
-      <div id="whoLabel" class="who" hidden></div>
+    <div class="when">
+      <span id="clock" class="clock"></span>
+      <span id="date" class="date"></span>
+      <span id="whoLabel" class="who" hidden></span>
     </div>
     <div class="topbar-actions">
       <button id="switchBtn" class="text-btn" hidden>Switch profile</button>
@@ -55,7 +55,10 @@
     </section>
 
     <section class="today" aria-labelledby="todayTitle">
-      <h2 id="todayTitle">Calendar</h2>
+      <div class="today-head">
+        <h2 id="todayTitle">Calendar</h2>
+        <button id="refreshCalendar" type="button" class="text-btn refresh-btn" aria-label="Refresh the calendar">↻ Refresh</button>
+      </div>
       <div id="todayList" class="agenda"></div>
       <a id="calendarLink" class="big-btn small calendar-link" href="/calendar">See the full calendar</a>
     </section>

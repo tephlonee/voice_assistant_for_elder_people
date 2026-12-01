@@ -210,7 +210,8 @@ def test_v1_database_gets_new_columns(tmp_path):
     """)
     con.close()
     d = Database(str(path))
-    assert d.one("PRAGMA user_version")["user_version"] == SCHEMA_VERSION == 2
+    assert d.one("PRAGMA user_version")["user_version"] == SCHEMA_VERSION == 3
+    assert d.query("SELECT * FROM details") == []  # v3 table created
     assert d.profile(1)["town"] is None and d.profile(1)["name"] == "Johnny"
     d.update_profile(1, town="Leeds")
     assert d.one("SELECT embedding FROM memories")["embedding"] is None
@@ -264,7 +265,9 @@ async def test_tavily_request_and_missing_key(monkeypatch):
     res = await lk.run(lookup.plan_lookup("How did Manchester United get on at the weekend?"))
     assert sent["auth"] == "Bearer tvly-test"
     assert sent["body"]["query"] == "Manchester United result" and sent["body"]["topic"] == "news"
-    assert res.ok and res.lines[0].startswith("Summary: United drew 1-1") and "bbc.co.uk" in res.lines[1]
+    assert "include_answer" not in sent["body"]  # Tavily's undated summary is no longer used
+    assert res.ok and len(res.lines) == 1 and res.lines[0].startswith("Man Utd 1-1 Brentford")
+    assert "published Sun 29 November 2026" in res.lines[0] and "bbc.co.uk" in res.lines[0]
     # No key: search off, weather still on, nothing crashes
     s = dataclasses.replace(Settings(), search_provider="tavily", tavily_api_key="")
     assert lookup.make_lookups(s).search_provider is None

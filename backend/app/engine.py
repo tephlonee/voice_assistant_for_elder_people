@@ -11,15 +11,17 @@ JSON-mode call that runs in the background.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import logging
 import re
 import time
 from collections import deque
 from contextlib import suppress
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, AsyncIterator, Awaitable, Callable
 
-from . import lookup, memory, personality, reminders, safety
+from . import agent, lookup, memory, metrics, personality, reminders, safety
 from .calendar_client import Agenda
 from .config import Settings
 from .db import Database, now_str
@@ -48,7 +50,8 @@ LLM_ERROR = "Sorry, I'm having a little trouble thinking just now. Could you say
 
 WHAT_DO_YOU_KNOW = re.compile(r"\bwhat do you (know|remember) about me\b", re.I)
 FORGET = re.compile(r"\bforget (that|what i (just )?said)\b", re.I)
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+# A sentence ends at . ! ? followed by a space, but not after "p.m.", "a.m.", "Dr.", "Mr.", "Mrs.", "Ms.", "St."
+_SENTENCE_END = re.compile(r"(?<=[.!?])(?<![ap]\.m\.)(?<!\bDr\.)(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bSt\.)\s+")
 
 # Questionnaire items are asked by the app, not the model: the model replies normally, then one of these
 # lead-ins and the item's fixed wording are added. Fixed wording keeps the instrument the same for everyone.
@@ -78,6 +81,7 @@ ASKED_TO_SAVE = re.compile(r"\b(remind|reminder|save|note|write (it |that |this 
 SAVE_WORDS = {"remind", "save", "saved", "note", "noted", "made a note", "add", "added", "set", "put",
               "let you know", "schedule", "scheduled"}
 FILLER = "Let me have a quick look for you."
+MORE_FILLER = "Just checking one more place."
 
 # JSON schema for note-taking. With Ollama this is enforced while generating (structured outputs), so the
 # reply always has the right shape. It does not make the content true: see memory.grounded().
@@ -98,6 +102,10 @@ EXTRACTION_SCHEMA: dict[str, Any] = {
             "properties": {"summary": {"type": "string"}, "start": {"type": "string"},
                            "evidence": {"type": "string"}},
             "required": ["summary", "start", "evidence"]}},
+        "details": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"detail": {"type": "string", "enum": list(agent.DETAILS)}, "value": {"type": "string"}},
+            "required": ["detail", "value"]}},
         "meals": {"type": "array", "items": {"type": "string"}},
         "mood": {"type": "string", "enum": ["positive", "neutral", "low"]},
         "questionnaire_score": {"type": ["integer", "null"]},
@@ -217,6 +225,41 @@ class TurnScheduler:
         self._worker = self._current = None
 
 
+class _Speculative:
+    """An LLM reply started early (while the planner runs), buffered until we know whether to use it."""
+
+    def __init__(self, stream: AsyncIterator[str]):
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._task = asyncio.create_task(self._pump(stream))
+
+    async def _pump(self, stream: AsyncIterator[str]) -> None:
+        try:
+            async for delta in stream:
+                await self._queue.put(delta)
+            await self._queue.put(None)
+        except asyncio.CancelledError:
+            # Close the LLM stream now (stops generation, and its metrics row is written as cancelled).
+            close = getattr(stream, "aclose", None)
+            if close:
+                with contextlib.suppress(Exception):
+                    await close()
+            raise
+        except Exception as e:  # passed on to whoever reads the stream
+            await self._queue.put(e)
+
+    async def stream(self) -> AsyncIterator[str]:
+        while True:
+            item = await self._queue.get()
+            if item is None:
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    def cancel(self) -> None:
+        self._task.cancel()
+
+
 class Companion:
     def __init__(self, db: Database, llm: LLMProvider, settings: Settings, pid: int,
                  agenda: Agenda | None = None, scheduler: TurnScheduler | None = None,
@@ -229,6 +272,9 @@ class Companion:
         self.scheduler = scheduler or TurnScheduler(settings.extraction_delay_seconds)
         self.embedder = embedder  # embeddings.OllamaEmbedder for memory retrieval; None = keyword matching
         self.lookups = lookups    # live lookups (weather, search); None = off
+        self.planner = agent.Planner(llm)  # decides what a reply needs (see agent.py)
+        self._last_lookup: dict[str, tuple[str, float]] = {}  # session -> (question, when): for follow-ups
+        self.last_steps: list[str] = []    # what the last turn's planning did (logs, CLI)
 
     # ------------------------------------------------------------------ helpers
     def profile(self) -> dict[str, Any]:
@@ -332,41 +378,104 @@ class Companion:
             return
 
         parts: list[str] = []
+        self.last_steps = []
+        query_vec = await self._embed_query(text)
+        names = (self.settings.persona_name, p["name"] or "")
 
-        # A question Ronnie asked last turn to fill a gap (e.g. their town for a weather lookup).
-        earlier_question = None
-        if p["pending_field"] == "town":
-            asked_before = p["pending_query"]
-            town = guess_town(text)
+        # Before replying: does Ronnie have what it needs? (agent.py: plan -> ask / look up -> review once)
+        waiting = (p["pending_field"], p["pending_query"]) if p["pending_field"] else None
+        if waiting:
             self.update_profile(pending_field=None, pending_query=None)
-            if town:  # (if it wasn't a town after all, carry on with the conversation as normal)
-                self.update_profile(town=town)
-                earlier_question = asked_before
+        planning = self._should_plan(text, waiting, session_id)
+        # While the planner thinks, start the ordinary reply too (if the LLM can take two requests at once).
+        # Most turns are conversation: then that reply is used and the plan costs no extra time. If the plan
+        # says to look something up or ask, it's thrown away.
+        spec = spec_drip = spec_messages = None
+        if planning and not waiting and getattr(self.llm, "parallel", False):
+            spec_drip = None if concern or NOT_NOW.search(text) else self._drip_due(p, session_id)
+            spec_messages = self._build_messages(p, text, message_id, spec_drip, concern, query_vec=query_vec)
+            with metrics.purpose("speculative"):
+                spec = _Speculative(self.llm.stream_chat(spec_messages))
+        plan = await self._plan(p, text, message_id, query_vec, waiting, session_id) if planning else None
+        if spec and plan and (plan.action != "answer" or plan.remember):
+            spec.cancel()
+            spec = None
+            metrics.record("speculative", extra={"used": False, "why": plan.action})
+        req: lookup.LookupRequest | None = None
+        resumed = None          # the earlier question we can now answer (they just told us what was missing)
+        question = text         # what the lookup answers, as a complete question
+        if plan:
+            for key, value in plan.remember.items():
+                agent.save_detail(self.db, self.pid, key, value, evidence=text)
+            if waiting and waiting[0] in plan.remember:
+                resumed = waiting[1]
             p = self.profile()
-
-        # Live lookup (weather, news, results, prices) for questions about current information.
-        lookup_text = earlier_question or text
-        req = lookup.plan_lookup(lookup_text, (self.settings.persona_name, p["name"] or ""))
-        found: lookup.LookupResult | None = None
-        if req and self.lookups:
-            if req.needs_location and not p["town"]:
+            if plan.action == "ask":  # (any reply started alongside the plan was already cancelled)
+                reply = plan.ask_question or agent.default_question(plan.ask_detail or "")
+                self.update_profile(pending_field=plan.ask_detail, pending_query=plan.question)
+                self._save("assistant", reply, session_id)
+                self._note(f"asked for {plan.ask_detail}; will come back to {plan.question!r}")
+                yield reply
+                return
+            req, question = plan.request, plan.question
+        else:
+            # Keyword rules (LOOKUP_PLANNER=keywords, ordinary chat, or the planner failed).
+            if waiting and waiting[0] == "town":
+                town = guess_town(text)
+                if town:  # (if it wasn't a town after all, carry on with the conversation as normal)
+                    self.update_profile(town=town)
+                    resumed = waiting[1]
+                p = self.profile()
+            question = resumed or text
+            req = lookup.plan_lookup(question, names) if self.lookups else None
+            if req and req.needs_location and not p["town"]:
+                if spec:
+                    spec.cancel()
                 reply = self._ask_for_town(req, text, session_id)
                 yield reply
                 return
+
+        # Live lookup (weather, news, results, prices): a filler is spoken while it runs.
+        found: lookup.LookupResult | None = None
+        if req and spec:  # (keyword fallback found something to look up)
+            spec.cancel()
+            spec = None
+            metrics.record("speculative", extra={"used": False, "why": "lookup"})
+        if req and self.lookups:
             parts.append(FILLER)
-            yield FILLER  # spoken while the lookup runs
-            found = await self.lookups.run(req, p["town"], p["country"])
+            yield FILLER
+            known = agent.known_details(self.db, self.pid)
+            town, country = known.get("town"), known.get("country")
+            found = await self.lookups.run(req, town, country)
+            self._note(f"looked up {req.kind} {list(req.all_queries)}: "
+                       + (f"{len(found.lines)} results" if found.ok else f"failed ({found.error})"))
+            # Did that answer it? If not, one more search with better queries (never more than one).
+            more = await self.planner.review(question, found, date.today(), names) if plan else ()
+            if more:
+                parts.append(MORE_FILLER)
+                yield MORE_FILLER
+                extra = await self.lookups.run(dataclasses.replace(req, query=more[0], queries=more), town, country)
+                self._note(f"results didn't answer it; searched again {list(more)}: "
+                           + (f"{len(extra.lines)} results" if extra.ok else f"failed ({extra.error})"))
+                found = found.merged_with(extra)
+            self._last_lookup[session_id] = (question, time.monotonic())
 
         pending = p["pending_item"]
-        drip = None if concern or found or NOT_NOW.search(text) else self._drip_due(p, session_id)
-        query_vec = await self._embed_query(text)
-        messages = self._build_messages(p, text, message_id, drip, concern, query_vec=query_vec, found=found,
-                                        lookup_question=lookup_text if found else None)
+        if spec:  # the reply started alongside the plan is the right one: use it
+            drip, messages, stream = spec_drip, spec_messages, spec.stream()
+            self._note("used the reply written while planning")
+            metrics.record("speculative", extra={"used": True})
+        else:
+            drip = None if concern or found or NOT_NOW.search(text) else self._drip_due(p, session_id)
+            messages = self._build_messages(p, text, message_id, drip, concern, query_vec=query_vec, found=found,
+                                            lookup_question=question if found else None, resumed=resumed)
+            with metrics.purpose("reply"):
+                stream = self.llm.stream_chat(messages)
 
         buf = ""
         allow = self._allowed_promises(text, found)
         try:
-            async for delta in self.llm.stream_chat(messages):
+            async for delta in stream:
                 buf += delta
                 sentences, buf = split_sentences(buf)
                 for s in map(clean_for_speech, sentences):
@@ -402,6 +511,49 @@ class Companion:
         elif pending:
             self.update_profile(pending_item=None)
         self.scheduler.queue(lambda: self._extract(message_id, text, reply, pending, messages))
+
+    def _should_plan(self, text: str, waiting: tuple[str, str] | None, session_id: str) -> bool:
+        """The planner looks at every turn when the LLM can plan and reply at the same time (OpenAI): the model
+        decides, not keywords. A local model serves one request at a time, so there a planner call on plain
+        chat would add seconds to every reply; it is skipped for messages that clearly don't need it (not a
+        question or request, not an answer to Ronnie's question, not right after a lookup or an offer)."""
+        if not self.lookups or self.settings.lookup_planner != "llm":
+            return False
+        if getattr(self.llm, "parallel", False):
+            return True
+        last = self._last_lookup.get(session_id)
+        recent = bool(last and time.monotonic() - last[1] < 15 * 60)
+        asked = self.db.one("SELECT content FROM messages WHERE profile_id = ? AND session_id = ? AND role = "
+                            "'assistant' ORDER BY id DESC LIMIT 1", (self.pid, session_id))
+        ronnie_asked = bool(asked and asked["content"].rstrip().endswith("?"))
+        return agent.might_need_planning(text, bool(waiting) or ronnie_asked, recent)
+
+    async def _plan(self, p: dict[str, Any], text: str, message_id: int, query_vec,
+                    waiting: tuple[str, str] | None, session_id: str) -> agent.Plan | None:
+        """Run the planner (agent.py); None = it failed, use the keyword rules."""
+        last = self._last_lookup.get(session_id)
+        recent = bool(last and time.monotonic() - last[1] < 15 * 60)
+        mems = memory.relevant_memories(
+            self.db, self.pid, text, k=4, include_core=False, query_vec=query_vec,
+            embed_model=self.embedder.model if self.embedder else None,
+            min_similarity=self.settings.memory_min_similarity, min_margin=self.settings.memory_min_margin)
+        t0 = time.monotonic()
+        plan = await self.planner.plan(
+            text, now=datetime.now(), known=agent.known_details(self.db, self.pid),
+            memories=[m["content"] for m in mems], history=self._history(message_id)[-6:], waiting=waiting,
+            last_lookup=last[0] if recent and last else None, private=(self.settings.persona_name, p["name"] or ""))
+        if plan is None:
+            self._note("planner failed: using keyword rules")
+            return None
+        self.last_steps += plan.steps
+        self._note(f"plan ({time.monotonic() - t0:.1f}s): {plan.describe()}; question {plan.question!r}"
+                   + (f"; remember {plan.remember}" if plan.remember else ""))
+        return plan
+
+    def _note(self, step: str) -> None:
+        """A step of the thinking before a reply: logged, and kept for the CLI (python -m app.agent --reply)."""
+        self.last_steps.append(step)
+        log.info("Agent [profile %d] %s", self.pid, step)
 
     def _ask_for_town(self, req: lookup.LookupRequest, text: str, session_id: str) -> str:
         """A lookup needs their town and we don't know it: ask, and say why. The answer comes next turn."""
@@ -449,11 +601,12 @@ class Companion:
             name = guess_name(text)
             if not name:
                 try:
-                    data = await self.llm.json_chat([
-                        {"role": "system", "content": "Extract the name the person wants to be called. "
-                                                      'Reply as JSON: {"name": "..."} or {"name": null}.'},
-                        {"role": "user", "content": text},
-                    ])
+                    with metrics.purpose("name"):
+                        data = await self.llm.json_chat([
+                            {"role": "system", "content": "Extract the name the person wants to be called. "
+                                                          'Reply as JSON: {"name": "..."} or {"name": null}.'},
+                            {"role": "user", "content": text},
+                        ])
                     name = data.get("name") if isinstance(data.get("name"), str) else None
                 except Exception:
                     log.exception("Name extraction failed")
@@ -536,8 +689,13 @@ class Companion:
             "calendar in the notes. If they ask you to remember or be reminded of something, confirm what and "
             "when. You can't do anything else (phone, book, order, check things later): never promise to; if "
             "they ask, say kindly that you can't.",
-            "- When the notes include live lookup results, answer only from them. Otherwise you don't know "
-            "today's news, scores, prices or weather: say so rather than guess.",
+            "- The app looks up live information for you (weather, news, sport, prices, opening times) when "
+            "they ask, and puts the results in the notes; it searches again if they ask you to check again. "
+            "Answer only from those results, and never make up news, scores, fixtures, prices or weather. If "
+            "there are no results in the notes, say you don't have that to hand right now and they can ask "
+            "you to look it up; never claim you have no way of checking.",
+            "- Their words come from speech recognition and may contain misheard words. Read them by sound and "
+            "context (\"mark schedule\" probably means \"match schedule\"); if the meaning is really unclear, ask.",
             f"How to speak with {name}: {personality.tone_policy(traits, loneliness, p['condition'])}",
             f"{name}'s newest message may end with a <context> block of background notes from the app "
             "(the time, things you remember, reminders, instructions). Use them quietly; never read them out "
@@ -551,12 +709,16 @@ class Companion:
     def context_block(self, p: dict[str, Any], user_text: str,
                       drip: personality.Item | None = None, concern: safety.Concern | None = None,
                       query_vec=None, found: lookup.LookupResult | None = None,
-                      lookup_question: str | None = None) -> str:
+                      lookup_question: str | None = None, resumed: str | None = None) -> str:
         name = p["name"] or "friend"
         now = datetime.now()
         lines = [f"Right now it is {now:%A %d %B %Y, %I:%M %p}."]
         if p["town"]:
             lines.append(f"{name} lives in {p['town']}" + (f", {p['country']}." if p["country"] else "."))
+        details = {k: v for k, v in agent.known_details(self.db, self.pid).items() if k not in agent.PROFILE_DETAILS}
+        if details:
+            lines.append(f"Details {name} has told you: "
+                         + "; ".join(f"{k.replace('_', ' ')}: {v}" for k, v in details.items()) + ".")
         mems = memory.relevant_memories(
             self.db, self.pid, user_text, k=4, include_core=False, query_vec=query_vec,
             embed_model=self.embedder.model if self.embedder else None,
@@ -574,10 +736,11 @@ class Companion:
             lines += self.agenda.context_lines(now)
         if concern and concern.severity == "low":
             lines.append(safety.LOW_MOOD_GUIDANCE)
+        if resumed:
+            lines.append(f'Earlier they asked: "{resumed}". You asked them something you needed to answer it, and '
+                         "this message is their reply: thank them briefly, then answer that earlier question.")
         if found:
-            if lookup_question and lookup_question != user_text:
-                lines.append(f'Earlier they asked: "{lookup_question}". Now that you know where they live, answer it.')
-            lines.append(found.context(lookup_question or user_text))
+            lines.append(found.context(lookup_question or user_text, now.date()))
         answered = personality.ITEMS.get(p["pending_item"]) if p["pending_item"] else None
         if answered:
             lines.append(
@@ -632,8 +795,9 @@ class Companion:
 
     def _build_messages(self, p: dict[str, Any], text: str, message_id: int,
                         drip: personality.Item | None, concern: safety.Concern | None, query_vec=None,
-                        found: lookup.LookupResult | None = None, lookup_question: str | None = None) -> list[Message]:
-        context = self.context_block(p, text, drip, concern, query_vec, found, lookup_question)
+                        found: lookup.LookupResult | None = None, lookup_question: str | None = None,
+                        resumed: str | None = None) -> list[Message]:
+        context = self.context_block(p, text, drip, concern, query_vec, found, lookup_question, resumed)
         return [
             {"role": "system", "content": self.stable_prompt(p)},
             *({"role": h["role"], "content": h["content"]} for h in self._history(message_id)),
@@ -666,6 +830,9 @@ class Companion:
             'dentist, hairdresser, a visit, a class). Each {"summary": a short title like "Doctor\'s appointment", '
             '"start": "YYYY-MM-DD HH:MM" worked out from the current date above, "evidence": the exact words from '
             "their message}. Only if they gave a day and a time. Otherwise [].",
+            '"details": named details their message states, from this list only: '
+            + "; ".join(f"{k} ({v})" for k, v in agent.DETAILS.items())
+            + '. Each {"detail": the name, "value": e.g. "Leeds United"}. Otherwise [].',
             '"meals": foods or drinks they say they actually ate or drank, a few words each. Otherwise [].',
             '"mood": their mood in that message: "positive", "neutral" or "low".',
         ]
@@ -693,7 +860,8 @@ class Companion:
         request = [*messages, {"role": "assistant", "content": reply},
                    {"role": "user", "content": self.extraction_followup(item)}]
         try:
-            data = await self.llm.json_chat(request, schema=EXTRACTION_SCHEMA)
+            with metrics.purpose("extraction"):
+                data = await self.llm.json_chat(request, schema=EXTRACTION_SCHEMA)
         except Exception:
             log.exception("Extraction failed")
             data = {}
@@ -760,6 +928,9 @@ class Companion:
                 reminders.add(self.db, self.pid, text, due, repeat, created_by="user")
             elif text:
                 log.info("Rejected reminder (the user didn't ask to be reminded): %r", text)
+        for key, value in agent.check_details(data.get("details"), user_text,
+                                              agent.known_details(self.db, self.pid)).items():
+            agent.save_detail(self.db, self.pid, key, value, evidence=user_text)
         said = memory.tokens(user_text)
         for meal in data.get("meals") or []:
             if not isinstance(meal, str) or not meal.strip():

@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import memory, personality, reminders, wake
+from . import memory, metrics, personality, reminders, wake
 from .calendar_client import Agenda, CalendarUnavailable, make_calendar
 from .config import Settings
 from .db import Database, now_str
@@ -41,6 +41,11 @@ db = Database(settings.db_path)
 if settings.profile_mode == "single":
     db.ensure_profile(1)
 llm = make_provider(settings)
+# Every LLM call, transcription, spoken sentence, lookup and turn is recorded here (see metrics.py).
+metrics.configure(settings.metrics_db,
+                  metrics.Prices(settings.llm_price_input, settings.llm_price_cached, settings.llm_price_output)
+                  if settings.llm_provider == "openai" else metrics.Prices(),
+                  settings.metrics_days)
 embedder = make_embedder(settings)  # memory retrieval by meaning (None = keywords)
 lookups = make_lookups(settings)    # weather + web search
 scheduler = TurnScheduler(settings.extraction_delay_seconds)  # shared: the LLM does one thing at a time
@@ -217,8 +222,9 @@ app = FastAPI(title="Elderly Voice Companion", lifespan=lifespan)
 # Every turn logs a TIMING line showing where the time went.
 
 class TurnTimer:
-    def __init__(self) -> None:
+    def __init__(self, mode: str = "text") -> None:
         self.t0 = time.perf_counter()
+        self.mode = mode
         self.marks: dict[str, float] = {}
 
     def mark(self, name: str) -> None:
@@ -231,6 +237,8 @@ class TurnTimer:
         if "llm_first_sentence" in data and stats:
             data["llm"] = {k: round(v, 2) for k, v in stats.items()}
         log.info("TIMING %s", " ".join(f"{k}={v}" for k, v in data.items()))
+        metrics.record("turn", purpose=self.mode, ms=round(data["total"] * 1000),
+                       extra={k: v for k, v in data.items() if isinstance(v, (int, float))})
         return data
 
 
@@ -243,7 +251,10 @@ async def say(ws: WebSocket, text: str, kind: str = "say", timer: TurnTimer | No
     if speaker.ready:
         pid = clients.get(ws)
         speed = db.profile(pid)["voice_speed"] if pid else 0.9
+        sw = metrics.Stopwatch()
         wav = await asyncio.to_thread(speaker.synthesize, text, speed)
+        metrics.record("tts", model=speaker.voice_path.stem, ms=sw.ms, ok=bool(wav),
+                       extra={"chars": len(text), "kind": kind})
         audio = base64.b64encode(wav).decode() if wav else None
     await send(ws, {"type": kind, "text": text, "audio": audio})
     if timer:
@@ -293,7 +304,8 @@ async def converse(ws: WebSocket, comp: Companion, session_id: str, text: str, c
 
 
 async def handle_text(ws: WebSocket, comp: Companion, session_id: str, text: str) -> None:
-    timer = TurnTimer()
+    metrics.profile(comp.pid)
+    timer = TurnTimer("text")
     comp.begin_turn()
     try:
         await send(ws, {"type": "status", "state": "thinking"})
@@ -303,7 +315,8 @@ async def handle_text(ws: WebSocket, comp: Companion, session_id: str, text: str
 
 
 async def handle_audio(ws: WebSocket, comp: Companion, session_id: str, audio: bytes, mode: str) -> None:
-    timer = TurnTimer()
+    metrics.profile(comp.pid)
+    timer = TurnTimer(mode)
     comp.begin_turn()  # pauses background LLM work so this turn isn't queued behind it
     try:
         if not transcriber.ready:
@@ -326,12 +339,20 @@ async def handle_audio(ws: WebSocket, comp: Companion, session_id: str, audio: b
         noise = not t.text or t.no_speech_prob > settings.stt_max_no_speech
         woke = wake.find_wake(t.text, settings.persona_name, aliases=settings.wake_aliases) if not noise else None
 
+        def heard(decision: str) -> None:  # one metrics row per utterance: numbers only, never the words
+            metrics.record("stt", purpose=mode, model=transcriber.model_name, ms=round(timer.marks["stt"] * 1000),
+                           extra={"audio_s": round(max(len(audio) - 44, 0) / 32000, 2),  # 16 kHz 16-bit WAV
+                                  "confidence": t.confidence, "no_speech": round(t.no_speech_prob, 3),
+                                  "words": len(t.text.split()), "decision": decision})
+
         if mode == "wake":
             if not woke or not woke.woke or wake.is_goodbye(t.text):
+                heard("noise" if noise else "ignored")
                 await send(ws, {"type": "ignored", "text": t.text})
                 return
             await send(ws, {"type": "transcript", "text": t.text, "confidence": t.confidence})
             onboarding = p["onboarding_step"] < len(ONBOARDING)
+            heard("woke")
             if onboarding or len(woke.remainder.split()) < 2:
                 # Just "Hi Ronnie": greet them (or ask the next getting-to-know-you question).
                 # While the greeting is spoken, pre-load the prompt so their first question is answered faster.
@@ -345,14 +366,17 @@ async def handle_audio(ws: WebSocket, comp: Companion, session_id: str, audio: b
 
         # Conversation mode: no wake word needed.
         if noise:
+            heard("noise")
             await send(ws, {"type": "ignored", "text": t.text})
             return
         if t.avg_logprob < settings.stt_min_logprob:
+            heard("clarify")
             await send(ws, {"type": "transcript", "text": t.text, "confidence": t.confidence, "uncertain": True})
             await say(ws, CLARIFY, timer=timer)
             await finish(ws, timer)
             return
         text = woke.remainder if woke and woke.woke and woke.remainder else t.text
+        heard("reply")
         await send(ws, {"type": "transcript", "text": t.text, "confidence": t.confidence})
         await send(ws, {"type": "status", "state": "thinking"})
         await converse(ws, comp, session_id, text, t.confidence, timer)

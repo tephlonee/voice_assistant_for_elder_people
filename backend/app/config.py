@@ -95,6 +95,9 @@ class Settings:
     search_url: str = field(default_factory=lambda: _env("SEARCH_URL", "http://localhost:8888"))
     # Weather from Open-Meteo (free, no key). "none" turns it off.
     weather_provider: str = field(default_factory=lambda: _env("WEATHER_PROVIDER", "open-meteo").lower())
+    # How Ronnie decides what it needs before replying (see agent.py): "llm" = a planning call that resolves
+    # dates and follow-ups, asks for missing details and picks the tool; "keywords" = the old keyword rules only.
+    lookup_planner: str = field(default_factory=lambda: _env("LOOKUP_PLANNER", "llm").lower())
 
     # "multi": several people share this device (testing); the app starts with a profile picker.
     # "single": one person per device; profile 1 is always used and the picker is never shown.
@@ -106,6 +109,20 @@ class Settings:
             "EMERGENCY_NUMBER", "your local emergency number, like 999 in the UK or 911 in the US"
         )
     )
+
+    # Observability (metrics.py): one row per LLM call, transcription, spoken sentence, lookup and turn.
+    # Empty METRICS_DB = metrics.db next to the main database. Rows older than METRICS_DAYS are removed.
+    metrics_db_path: str = field(default_factory=lambda: _env("METRICS_DB", ""))
+    metrics_days: float = field(default_factory=lambda: float(_env("METRICS_DAYS", "90")))
+    # LLM prices in USD per million tokens, to estimate cost (0 = not tracked). Take them from the
+    # provider's pricing page for OPENAI_MODEL; cached = price for cached input tokens.
+    llm_price_input: float = field(default_factory=lambda: float(_env("LLM_PRICE_INPUT", "0")))
+    llm_price_cached: float = field(default_factory=lambda: float(_env("LLM_PRICE_CACHED", "0")))
+    llm_price_output: float = field(default_factory=lambda: float(_env("LLM_PRICE_OUTPUT", "0")))
+
+    @property
+    def metrics_db(self) -> Path:
+        return Path(self.metrics_db_path) if self.metrics_db_path else self.db_path.parent / "metrics.db"
 
     @property
     def active_model(self) -> str:

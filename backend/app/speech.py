@@ -192,6 +192,97 @@ def _save_wav(path: str, samples) -> None:
         w.writeframes(pcm.tobytes())
 
 
+TEST_SENTENCES = [
+    "Is Manchester United playing today?",
+    "Remind me to take my tablets at nine o'clock tonight.",
+    "Hi Ronnie.",
+    "My grandson Tom is coming round on Sunday afternoon with his two little girls.",
+    "Can you check the match schedule again? I think they play Brentford on Saturday.",
+    "What's the weather going to be like in Leeds tomorrow morning?",
+]
+
+
+def make_test_clips(folder: Path, voice_path: Path) -> int:
+    """Speak TEST_SENTENCES with Piper into folder/NN.wav plus NN.txt (the expected words)."""
+    sp = Speaker(voice_path)
+    sp.load()
+    if not sp.ready:
+        raise RuntimeError(f"Piper failed to load: {sp.error}")
+    folder.mkdir(parents=True, exist_ok=True)
+    for i, text in enumerate(TEST_SENTENCES, 1):
+        (folder / f"tts_{i:02d}.wav").write_bytes(sp.synthesize(text, 0.9))
+        (folder / f"tts_{i:02d}.txt").write_text(text, encoding="utf-8")
+    return len(TEST_SENTENCES)
+
+
+def _rss_mb() -> float | None:
+    """This process's memory use (Linux only, e.g. inside the container)."""
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024
+    except OSError:
+        pass
+    return None
+
+
+def bench(folder: Path, models: list[str], compute_type: str, download_root: str | None,
+          prompt: str | None = None) -> list[dict]:
+    """Transcribe every WAV in `folder` with each model; print per-clip and average results.
+    A clip's expected words come from the .txt next to it (if there is one)."""
+    import gc
+    import time
+
+    clips = sorted(folder.glob("*.wav"))
+    if not clips:
+        raise FileNotFoundError(f"No .wav files in {folder}")
+    audio = {c: decode_audio(c.read_bytes()) for c in clips}
+    expected = {c: c.with_suffix(".txt").read_text(encoding="utf-8").strip()
+                for c in clips if c.with_suffix(".txt").exists()}
+    total_audio = sum(len(a) for a in audio.values()) / 16000
+    print(f"{len(clips)} clips, {total_audio:.1f}s of audio in total. Hint: {prompt!r}\n")
+    summary = []
+    for name in models:
+        stt = Transcriber(name, compute_type, download_root)
+        t0 = time.perf_counter()
+        stt.load()
+        if not stt.ready:
+            print(f"== {name}: failed to load: {stt.error}\n")
+            continue
+        load_s = time.perf_counter() - t0
+        print(f"== {name}  (loaded in {load_s:.1f}s"
+              + (f", process memory {_rss_mb():.0f} MB" if _rss_mb() else "") + ")")
+        stt.transcribe(audio[clips[0]][:16000], prompt)  # warm-up, not timed
+        rows, took_all, wers = [], 0.0, []
+        for c in clips:
+            t0 = time.perf_counter()
+            r = stt.transcribe(audio[c], prompt)
+            took = time.perf_counter() - t0
+            took_all += took
+            secs = len(audio[c]) / 16000
+            wer = _word_error_rate(expected[c], r.text) if c in expected else None
+            if wer is not None:
+                wers.append(wer)
+            rows.append((c.name, secs, took, r.confidence, wer, r.text))
+            print(f"  {c.name:<22} {secs:4.1f}s audio  {took:5.2f}s  conf {r.confidence:.2f}  "
+                  f"WER {'  -  ' if wer is None else f'{wer:4.0%}'}  heard: {r.text!r}")
+            if wer and c in expected:
+                print(f"  {'':<22} expected: {expected[c]!r}")
+        avg_wer = sum(wers) / len(wers) if wers else None
+        print(f"  -> {took_all / len(clips):.2f}s per clip on average, {took_all / total_audio:.2f}x real time"
+              + (f", average WER {avg_wer:.0%}" if avg_wer is not None else "") + "\n")
+        summary.append({"model": name, "load_s": load_s, "per_clip_s": took_all / len(clips),
+                        "rtf": took_all / total_audio, "wer": avg_wer, "rss_mb": _rss_mb()})
+        del stt
+        gc.collect()
+    if len(summary) > 1:
+        print(f"{'model':<18}{'load':>7}{'per clip':>10}{'x real time':>13}{'avg WER':>9}")
+        for s in summary:
+            wer = "-" if s["wer"] is None else f"{s['wer']:.0%}"
+            print(f"{s['model']:<18}{s['load_s']:>6.1f}s{s['per_clip_s']:>9.2f}s{s['rtf']:>13.2f}{wer:>9}")
+    return summary
+
+
 if __name__ == "__main__":
     # Live speech-to-text test from backend/:
     #   python -m app.speech                         speak into the mic, see what Whisper hears (loops)
@@ -224,6 +315,12 @@ if __name__ == "__main__":
     p.add_argument("text")
     p.add_argument("-o", "--out", default="tts_test.wav")
     p.add_argument("--speed", type=float, default=0.9)
+    p = sub.add_parser("make-clips", help="Speak the built-in test sentences with Piper into a folder (wav + txt)")
+    p.add_argument("folder")
+    p = sub.add_parser("bench", help="Compare Whisper models on every .wav in a folder (speed, confidence, WER)")
+    p.add_argument("folder")
+    p.add_argument("--models", default="base.en,small.en",
+                   help="Comma-separated, e.g. base.en,small.en,medium.en,large-v3-turbo")
     args = ap.parse_args()
     logging.basicConfig(level=logging.WARNING)
 
@@ -242,6 +339,15 @@ if __name__ == "__main__":
         wav = sp.synthesize(args.text, args.speed)
         Path(args.out).write_bytes(wav)
         sys.exit(print(f"Wrote {args.out} ({len(wav) / 1024:.0f} KB) in {time.perf_counter() - t0:.2f}s"))
+
+    if args.cmd == "make-clips":
+        n = make_test_clips(Path(args.folder), s.piper_voice)
+        sys.exit(print(f"Wrote {n} test clips (wav + expected txt) to {args.folder}"))
+
+    if args.cmd == "bench":
+        bench(Path(args.folder), [m.strip() for m in args.models.split(",") if m.strip()],
+              s.whisper_compute_type, s.whisper_download_root or None, args.prompt)
+        sys.exit()
 
     stt = Transcriber(args.model, s.whisper_compute_type, s.whisper_download_root or None)
     print(f"Loading Whisper '{args.model}' (downloads on first use)...")

@@ -99,6 +99,10 @@ The phone also needs to trust mkcert's root certificate. Run `mkcert -CAROOT` to
 | `SEARCH_PROVIDER` | `tavily` | Live search: `tavily` (needs `TAVILY_API_KEY`), `searxng` (the optional `search` service), `mock` (canned results) or `none` |
 | `TAVILY_API_KEY` | | Key from https://tavily.com |
 | `WEATHER_PROVIDER` | `open-meteo` | Free, no key. `none` turns weather off. |
+| `LOOKUP_PLANNER` | `llm` | `llm`: a planning call decides what a question needs (dates, follow-ups, missing details, which tool). `keywords`: the older keyword rules only (faster, less clever) |
+| `LLM_PRICE_INPUT` / `LLM_PRICE_CACHED` / `LLM_PRICE_OUTPUT` | `0` | USD per million tokens, to estimate LLM cost in the metrics (0 = tokens counted, cost not shown) |
+| `METRICS_DB` / `METRICS_DAYS` | next to `DB_PATH` / `90` | Where metrics are recorded, and how long they are kept |
+| `GRAFANA_PASSWORD` / `GRAFANA_PORT` | `change-me` / `3000` | The optional Grafana dashboard (see "Monitoring") |
 | `SEARXNG_SECRET` | `change-me` | Secret for the SearXNG service, if you use it |
 | `EMERGENCY_NUMBER` | UK/US text | Spoken in safety replies |
 | `DB_PATH` | `backend/data/companion.db` | |
@@ -122,10 +126,16 @@ Every module in `backend/app/` can be run on its own. Run them as modules from `
 | `python -m app.speech --model small.en --save clips/` | Try a different Whisper model, and keep each recording as a WAV |
 | `python -m app.speech file recording.wav` | Transcribe an existing file (wav, mp3, m4a, webm) |
 | `python -m app.speech tts "Hello" -o hello.wav` | Piper voice (text-to-speech) |
+| `python -m app.speech make-clips /tmp/stt_bench` | Speak six built-in test sentences with Piper into a folder (`.wav` plus the expected words in `.txt`) |
+| `python -m app.speech bench /tmp/stt_bench --models base.en,small.en,medium.en,large-v3-turbo` | **Compare Whisper models** on every `.wav` in a folder: load time, seconds per clip, speed vs real time, confidence and word error rate (against the `.txt` next to each clip). Run it in the container for real speeds: `docker compose exec backend python -m app.speech bench ...` |
 | `python -m app.llm "Hello"` / `--provider openai` / `--json` | Talks to the language model directly. Leave out the prompt for an interactive chat. |
 | `python -m app.engine --name Margaret --drip-now` | Full conversation in the terminal, showing extracted memories, reminders, appointments, meals, mood and questionnaire items. `/profile`, `/prompt`, `/memories` and `/calendar` show what's going on inside. `--town Leeds`, `--search mock`, `--no-embed` change the lookups and retrieval. |
 | `python -m app.embeddings "my grandson is coming" "Tom visits on Sunday" "Johnny likes pizza"` | How similar a message is to some memories, and which would be used |
-| `python -m app.lookup "What's the weather like?" --town Leeds` / `"How did United get on?"` / `--plan-only "..."` | Live lookups: whether a message triggers one, the search query sent, and the results Ronnie would get |
+| `python -m app.lookup "What's the weather like?" --town Leeds` / `"How did United get on?"` / `--plan-only "..."` | Keyword lookups (the fallback): whether a message triggers one, the search query sent, and the results Ronnie would get |
+| `python -m app.agent "Is Manchester United playing today?" --profile 1` | **The planning step**, on a copy of the real database (nothing real changes): what Ronnie knew, the plan (resolved question, dates, queries), the results, and whether it searched again |
+| `python -m app.agent "What about tomorrow?" --profile 1 --history "Is Manchester United playing today?" --reply` | A follow-up, with the whole turn: Ronnie's spoken reply and every step. `--history "ronnie: ..."` adds Ronnie's lines |
+| `python -m app.agent "Is my team playing tonight?" --name Ann --town York --reply` | Fresh test profile: Ronnie asks which team. Then `--waiting favourite_team "Is Ann's team playing tonight?"` with the answer as the text shows it being remembered and the question resumed |
+| `python -m app.metrics --demo` / `--hours 1` | **Monitoring report:** LLM calls, tokens and cost by purpose (planner, reply, review...), latency of each stage, speech ignored vs answered, slowest turns. `--demo` uses sample data in a temporary file |
 | `python -m app.calendar_client` / `--days 14 --seed alice` / `--google` / `--stats 365` | The simulated calendar: a week of events, the same events as Google API JSON, or how often each kind of event occurs |
 | `python -m app.wake "Hi Ronny, what's on today?" "Bonnie and Clyde is on"` | Whether a transcript would wake the assistant, and what's left after the name |
 | `python -m app.personality score tipi1=6 ucla1=3` | Trait scoring and the tone instructions for both study conditions |
@@ -210,12 +220,58 @@ Only memories related to what the user just said are given to the model; unrelat
 
 ## Live lookups and location
 
-Ronnie can look up the weather, news, football results and prices. The app decides, not the model: a question about current information (keyword rules in `backend/app/lookup.py`) makes Ronnie say "Let me have a quick look for you", fetch, and answer only from the results.
-- **Weather:** Open-Meteo, for the user's town.
-- **Everything else:** [Tavily](https://tavily.com), a search API built for AI apps. It returns clean snippets and a one-line summary. News and sport questions are cut down to the topic ("Manchester United result") and use its news mode (the past week). Without an account, use the self-hosted [SearXNG](https://docs.searxng.org) service instead (`SEARCH_PROVIDER=searxng`, `docker compose --profile searxng up -d`).
+Ronnie can look up the weather, news, football fixtures and results, prices and opening times. Before replying to a question, a short **planning step** (`backend/app/agent.py`) works out what the answer needs:
+
+1. **Gather what's known** (code, every time): today's date and time, their town and other named details (favourite team, GP surgery...), memories that match the message, the last few messages, and what Ronnie last looked up.
+2. **Plan** (one LLM call, JSON): rewrite the message as a complete question with real dates ("today" becomes "Tuesday 1 December 2026", "what about tomorrow?" after a football question becomes that team on 2 December), allowing for misheard words. Then pick one:
+   - **answer**: nothing to look up (chat, or it's in the calendar or memories);
+   - **ask**: a detail is missing ("Which team do you support?"). Ronnie asks, remembers the answer, and comes back to the original question;
+   - **look up**: weather for a place the model names (anywhere: "Los Angeles"; for a country it picks the main city; for "here" it uses their town), or a web search with one precise, dated query and one broad query (the place is added if the question names one).
+
+   The model's choices stand. Code only removes what isn't allowed: unknown detail names, details the person's words don't support, their name in a search, and asking the same question twice in a row. The only thing it fills in is a place for the weather (their town, or a question asking for it).
+3. **Review** (at most once): if the results don't answer the question for the right date, one more search with better queries. Never more, so there's no long silence.
+4. **Answer** from the results only. Each result shows its publication date, and Ronnie is told which day was asked about, so an old page saying "today" isn't taken as today.
+
+With OpenAI the planner sees **every** turn, so "Yes, check" after Ronnie offered to look something up works. To avoid slowing down ordinary chat, the normal reply is started at the same time as the plan and used when no lookup is needed. Ollama answers one request at a time, so with Ollama ordinary chat skips the planner (it still runs for questions, answers to Ronnie's questions, and follow-ups to a lookup or an offer). If the planning call fails, or `LOOKUP_PLANNER=keywords`, the keyword rules in `backend/app/lookup.py` decide instead. To watch it think: `docker compose logs -f backend | Select-String Agent`, or `python -m app.agent` (see the CLI table).
+
+- **Weather:** Open-Meteo, for the user's town (today and the next two days).
+- **Everything else:** [Tavily](https://tavily.com), a search API built for AI apps. The precise query uses its news mode with a date range around the day asked about; the broad query searches the whole web (fixture lists live on undated club pages). Tavily's one-line "answer" is not used: it has no date and once called a four-day-old match "today". Without an account, use the self-hosted [SearXNG](https://docs.searxng.org) service instead (`SEARCH_PROVIDER=searxng`, `docker compose --profile searxng up -d`).
+- **Named details:** what Ronnie can know by name is a fixed list (`DETAILS` in `agent.py`: town, country, favourite team, favourite sport, GP surgery, pharmacy, place of worship). The model can only propose values; code saves one only if the person's own words contain it, or sound like it ("I live in Troll Hetan" supports Trollhättan: letters at least 75% alike, for names of 6 letters or more). The model's correct spelling is what gets saved. Town and country are on the profile (and in **About them**), the rest in the `details` table. Details are also picked up from ordinary chat by the background note-taking.
 - **Privacy:** only the topic is sent (names and filler words removed), plus the town for local questions. Never the conversation. With Tavily the query leaves the device; with SearXNG it goes to the search engines SearXNG asks.
 - **Location:** the caregiver can set the town in **About them** on the dashboard. If it isn't set and a question needs it, Ronnie asks which town and says why, then answers the original question.
 - **No invented abilities:** Ronnie is told what the app can really do. Sentences promising anything else ("I'll call the surgery", "I've saved that" when nothing was asked) are removed from the reply.
+
+## Monitoring
+
+Every LLM call, transcription, spoken sentence, lookup and whole turn is recorded as one row in a small SQLite file (`backend/app/metrics.py`; in Docker the `metrics-data` volume). Only numbers and labels are stored, never what anyone said.
+
+| Recorded | What you learn |
+|---|---|
+| **LLM calls**, labelled by purpose: `planner`, `reply`, `speculative` (reply written while planning), `review` (second search), `extraction` (note-taking), `name`, `prime` | How many calls each turn makes and why; tokens in (and how many were cached), out and hidden reasoning; estimated cost; time to first token; failures; replies stopped part-way |
+| **Early replies**: used or dropped | How often the reply written while planning was wasted |
+| **Speech-to-text**: time, audio length, confidence, no-speech, decision (`reply`, `woke`, `ignored`, `noise`, `clarify`) | Speed of the Whisper model; how often background speech is heard and ignored |
+| **Text-to-speech**: time and length of each sentence | Piper speed |
+| **Lookups**: tool, time, results, failures | Search and weather speed; Tavily credits used |
+| **Turns**: total and each stage (`stt`, `llm_first_sentence`, `first_audio_sent`) | Where a slow reply spent its time |
+
+**In the terminal:** `docker compose exec backend python -m app.metrics --hours 1`.
+
+**In Grafana** (optional, about 200 MB of memory):
+
+```
+docker compose --profile monitoring up -d
+```
+
+Open http://localhost:3000 and log in as `admin` with `GRAFANA_PASSWORD` from `.env`. The **Ronnie** dashboard shows:
+- cost, calls per turn, turn time, time to first audio, % of speech ignored, % of early replies used
+- LLM calls by purpose and tokens over time
+- latency of each stage
+- the confidence of every utterance (answered vs ignored)
+- the slowest turns and lookups
+
+Grafana reads the metrics file read-only and never sees the main database.
+
+Cost needs `LLM_PRICE_INPUT`, `LLM_PRICE_CACHED` and `LLM_PRICE_OUTPUT` in `.env`, from your provider's pricing page. With Ollama the cost is 0.
 
 ## Questionnaire delivery
 

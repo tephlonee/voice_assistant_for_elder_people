@@ -1,0 +1,11 @@
+# Grafana reads the metrics file the backend writes (backend/app/metrics.py), read-only.
+apiVersion: 1
+datasources:
+  - name: Ronnie metrics
+    type: frser-sqlite-datasource
+    uid: ronnie-metrics
+    access: proxy
+    isDefault: true
+    jsonData:
+      path: /metrics/metrics.db
+      pathOptions: mode=ro

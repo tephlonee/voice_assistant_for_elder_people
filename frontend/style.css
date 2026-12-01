@@ -36,9 +36,11 @@ button { font: inherit; cursor: pointer; }
 
 .topbar {
   display: flex; justify-content: space-between; align-items: center;
-  padding: 12px 16px; border-bottom: 2px solid var(--border); background: var(--surface);
+  padding: 6px 16px; border-bottom: 2px solid var(--border); background: var(--surface); gap: 12px;
 }
-.clock { font-size: 1.6rem; font-weight: 700; }
+.when { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 12px; min-width: 0; }
+.clock { font-size: 1.3rem; font-weight: 700; }
+.topbar .text-btn { min-height: 44px; padding: 6px 14px; }
 .date { color: var(--muted); }
 .text-btn {
   background: none; border: 2px solid var(--primary); color: var(--primary);
@@ -120,7 +122,10 @@ button { font: inherit; cursor: pointer; }
 }
 .banner p { margin: 0; }
 
-.today h2 { margin: 0 0 10px; }
+.today h2 { margin: 0; }
+.today-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.refresh-btn { min-height: 48px; padding: 6px 14px; font-size: 1rem; }
+.refresh-btn:disabled { opacity: .6; }
 .agenda-day { font-size: 1rem; margin: 16px 0 8px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 .agenda-day:first-child { margin-top: 0; }
 .calendar-link { display: flex; align-items: center; justify-content: center; margin-top: 16px; text-decoration: none; }
@@ -135,6 +140,15 @@ button { font: inherit; cursor: pointer; }
 .today-list li.empty { color: var(--muted); }
 .today-list li.event { border-left: 6px solid var(--accent); }
 .today-list .where { display: block; color: var(--muted); font-size: .9em; }
+/* Sidebar: long names end in "…" (full text on hover, or tap to expand). */
+.today .today-list li { min-width: 0; cursor: pointer; }
+.today .today-list .time { flex-shrink: 0; min-width: 4.5em; }
+.today .today-list .what { flex: 1; min-width: 0; }
+.today .today-list .what-text, .today .today-list .where {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.today .today-list li.expanded .what-text, .today .today-list li.expanded .where { white-space: normal; }
+.today .today-list li.empty { cursor: default; }
 
 .settings {
   border: none; border-radius: 18px; padding: 24px; width: min(92vw, 560px);
@@ -180,5 +194,6 @@ button { font: inherit; cursor: pointer; }
 .profile-card .pid { color: var(--muted); font-size: .9rem; }
 .profile-card.new { border-style: dashed; font-weight: 700; justify-content: center; }
 .topbar-actions { display: flex; gap: 8px; align-items: center; }
-.who { color: var(--muted); font-size: .95rem; margin-top: 2px; }
+.who { color: var(--muted); font-size: .9rem; }
+.who::before { content: "· "; }
 .caregiver-link { margin-top: 18px; color: var(--muted); font-size: .95rem; }

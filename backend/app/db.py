@@ -5,6 +5,7 @@ Schema versions (stored in PRAGMA user_version):
   1  `profiles` table; every other table has `profile_id` -> profiles(id) ON DELETE CASCADE.
   2  profiles: town, country (for weather/local lookups), pending_field/pending_query (a question Ronnie
      asked to fill a gap); memories: embedding + embedding_model (semantic retrieval).
+  3  details table: things Ronnie knows about them by name (favourite team, GP surgery...), see agent.DETAILS.
 Opening an older database backs it up next to itself and migrates it (v0 rows all go to profile 1).
 """
 from __future__ import annotations
@@ -18,7 +19,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 PROFILE_FK = "profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE"
 
@@ -118,6 +119,14 @@ TABLE_SQL: dict[str, str] = {
         ts TEXT NOT NULL,
         PRIMARY KEY (profile_id, event_id)
     )""",
+    "details": f"""CREATE TABLE details (           -- named facts the assistant can use (see agent.DETAILS)
+        {PROFILE_FK},
+        key TEXT NOT NULL,                          -- e.g. favourite_team
+        value TEXT NOT NULL,                        -- e.g. Manchester United
+        evidence TEXT,                              -- their words it came from
+        ts TEXT NOT NULL,
+        PRIMARY KEY (profile_id, key)
+    )""",
 }
 
 INDEXES = """
@@ -194,10 +203,15 @@ class Database:
         return [r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")]
 
     def _add_columns(self, version: int, backup: bool = True) -> None:
-        """v1 -> v2 and later: only new nullable columns, so ALTER TABLE ADD COLUMN is enough."""
+        """v1 -> v2 and later: only new tables and new nullable columns, so CREATE TABLE and
+        ALTER TABLE ADD COLUMN are enough."""
         backup = self._backup(f"v{version}") if backup else "(made before the v0 migration)"
         log.warning("Upgrading database schema v%d -> v%d. Backup: %s", version, SCHEMA_VERSION, backup)
         with self._conn:
+            existing = self._tables()
+            for table, sql in TABLE_SQL.items():
+                if table not in existing:
+                    self._conn.execute(sql)
             for v, table, column in ADDED_COLUMNS:
                 if v > version and column.split()[0] not in self._columns(table):
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")

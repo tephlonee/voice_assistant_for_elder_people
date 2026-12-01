@@ -1,0 +1,683 @@
+{
+  "uid": "ronnie",
+  "title": "Ronnie",
+  "tags": [
+    "ronnie"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "editable": true,
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "LLM cost (selected range)",
+      "description": "Estimated from LLM_PRICE_* in .env (0 if not set).",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "table",
+          "rawQueryText": "SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM events WHERE kind = 'llm' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "queryText": "SELECT COALESCE(SUM(cost_usd), 0) AS cost FROM events WHERE kind = 'llm' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "LLM calls per turn",
+      "description": "Planner + reply + review + extraction... divided by turns.",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 4,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "table",
+          "rawQueryText": "SELECT CAST(SUM(kind = 'llm') AS REAL) / MAX(SUM(kind = 'turn'), 1) AS calls FROM events WHERE ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "queryText": "SELECT CAST(SUM(kind = 'llm') AS REAL) / MAX(SUM(kind = 'turn'), 1) AS calls FROM events WHERE ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Average turn (s)",
+      "description": "From the end of speech to the last word of the reply.",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "table",
+          "rawQueryText": "SELECT AVG(ms) / 1000.0 AS seconds FROM events WHERE kind = 'turn' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "queryText": "SELECT AVG(ms) / 1000.0 AS seconds FROM events WHERE kind = 'turn' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Average time to first audio (s)",
+      "description": "How long the person waits before Ronnie starts speaking.",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "table",
+          "rawQueryText": "SELECT AVG(json_extract(extra, '$.first_audio_sent')) AS seconds FROM events WHERE kind = 'turn' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "queryText": "SELECT AVG(json_extract(extra, '$.first_audio_sent')) AS seconds FROM events WHERE kind = 'turn' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Speech ignored (%)",
+      "description": "Utterances dropped as noise or without the wake phrase (TV, other people).",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "table",
+          "rawQueryText": "SELECT 100.0 * SUM(json_extract(extra, '$.decision') IN ('ignored', 'noise')) / MAX(COUNT(*), 1) AS pct FROM events WHERE kind = 'stt' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "queryText": "SELECT 100.0 * SUM(json_extract(extra, '$.decision') IN ('ignored', 'noise')) / MAX(COUNT(*), 1) AS pct FROM events WHERE kind = 'stt' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Early replies used (%)",
+      "description": "Replies written while the planner ran that were used. Dropped ones cost tokens for nothing.",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 20,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "table",
+          "rawQueryText": "SELECT 100.0 * SUM(json_extract(extra, '$.used')) / MAX(COUNT(*), 1) AS pct FROM events WHERE kind = 'speculative' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "queryText": "SELECT 100.0 * SUM(json_extract(extra, '$.used')) / MAX(COUNT(*), 1) AS pct FROM events WHERE kind = 'speculative' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo()",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "none",
+        "graphMode": "none",
+        "textMode": "value"
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "LLM calls by purpose (per 5 min)",
+      "description": "",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "time series",
+          "rawQueryText": "SELECT CAST(ts / 300 AS INTEGER) * 300 AS time, SUM(purpose = 'planner') AS planner, SUM(purpose = 'reply') AS reply, SUM(purpose = 'speculative') AS speculative, SUM(purpose = 'review') AS review, SUM(purpose = 'extraction') AS extraction, SUM(purpose NOT IN ('planner','reply','speculative','review','extraction')) AS other FROM events WHERE kind = 'llm' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() GROUP BY 1 ORDER BY 1",
+          "queryText": "SELECT CAST(ts / 300 AS INTEGER) * 300 AS time, SUM(purpose = 'planner') AS planner, SUM(purpose = 'reply') AS reply, SUM(purpose = 'speculative') AS speculative, SUM(purpose = 'review') AS review, SUM(purpose = 'extraction') AS extraction, SUM(purpose NOT IN ('planner','reply','speculative','review','extraction')) AS other FROM events WHERE kind = 'llm' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() GROUP BY 1 ORDER BY 1",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Tokens (per 5 min)",
+      "description": "",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "time series",
+          "rawQueryText": "SELECT CAST(ts / 300 AS INTEGER) * 300 AS time, SUM(input_tokens - COALESCE(cached_tokens, 0)) AS input_fresh, SUM(cached_tokens) AS input_cached, SUM(output_tokens) AS output, SUM(reasoning_tokens) AS reasoning FROM events WHERE kind = 'llm' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() GROUP BY 1 ORDER BY 1",
+          "queryText": "SELECT CAST(ts / 300 AS INTEGER) * 300 AS time, SUM(input_tokens - COALESCE(cached_tokens, 0)) AS input_fresh, SUM(cached_tokens) AS input_cached, SUM(output_tokens) AS output, SUM(reasoning_tokens) AS reasoning FROM events WHERE kind = 'llm' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() GROUP BY 1 ORDER BY 1",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "spanNulls": true,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Latency by stage (average per 5 min)",
+      "description": "",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 16,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "time series",
+          "rawQueryText": "SELECT CAST(ts / 300 AS INTEGER) * 300 AS time, AVG(CASE WHEN kind = 'stt' THEN ms END) / 1000.0 AS speech_to_text, AVG(CASE WHEN kind = 'llm' AND purpose = 'planner' THEN ms END) / 1000.0 AS planner, AVG(CASE WHEN kind = 'llm' AND purpose IN ('reply', 'speculative') AND cancelled = 0 THEN first_ms END) / 1000.0 AS reply_first_token, AVG(CASE WHEN kind = 'tts' THEN ms END) / 1000.0 AS tts_per_sentence, AVG(CASE WHEN kind = 'lookup' THEN ms END) / 1000.0 AS lookup, AVG(CASE WHEN kind = 'turn' THEN json_extract(extra, '$.first_audio_sent') END) AS first_audio, AVG(CASE WHEN kind = 'turn' THEN ms END) / 1000.0 AS whole_turn FROM events WHERE ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() GROUP BY 1 ORDER BY 1",
+          "queryText": "SELECT CAST(ts / 300 AS INTEGER) * 300 AS time, AVG(CASE WHEN kind = 'stt' THEN ms END) / 1000.0 AS speech_to_text, AVG(CASE WHEN kind = 'llm' AND purpose = 'planner' THEN ms END) / 1000.0 AS planner, AVG(CASE WHEN kind = 'llm' AND purpose IN ('reply', 'speculative') AND cancelled = 0 THEN first_ms END) / 1000.0 AS reply_first_token, AVG(CASE WHEN kind = 'tts' THEN ms END) / 1000.0 AS tts_per_sentence, AVG(CASE WHEN kind = 'lookup' THEN ms END) / 1000.0 AS lookup, AVG(CASE WHEN kind = 'turn' THEN json_extract(extra, '$.first_audio_sent') END) AS first_audio, AVG(CASE WHEN kind = 'turn' THEN ms END) / 1000.0 AS whole_turn FROM events WHERE ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() GROUP BY 1 ORDER BY 1",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "spanNulls": true,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "type": "table",
+      "title": "LLM by purpose",
+      "description": "",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 12,
+        "w": 8,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "table",
+          "rawQueryText": "SELECT purpose, COUNT(*) AS calls, SUM(cancelled) AS cancelled, SUM(ok = 0) AS failed, SUM(input_tokens) AS tokens_in, SUM(cached_tokens) AS cached, SUM(output_tokens) AS tokens_out, ROUND(SUM(cost_usd), 4) AS cost_usd, ROUND(AVG(ms) / 1000.0, 2) AS avg_s, ROUND(MAX(ms) / 1000.0, 2) AS max_s FROM events WHERE kind = 'llm' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() GROUP BY purpose ORDER BY calls DESC",
+          "queryText": "SELECT purpose, COUNT(*) AS calls, SUM(cancelled) AS cancelled, SUM(ok = 0) AS failed, SUM(input_tokens) AS tokens_in, SUM(cached_tokens) AS cached, SUM(output_tokens) AS tokens_out, ROUND(SUM(cost_usd), 4) AS cost_usd, ROUND(AVG(ms) / 1000.0, 2) AS avg_s, ROUND(MAX(ms) / 1000.0, 2) AS max_s FROM events WHERE kind = 'llm' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() GROUP BY purpose ORDER BY calls DESC",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Speech-to-text: confidence of each utterance",
+      "description": "Each dot is one utterance. TV and other people usually show up as 'ignored'.",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 21,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "time series",
+          "rawQueryText": "SELECT ts AS time, CASE WHEN json_extract(extra, '$.decision') IN ('reply', 'woke') THEN json_extract(extra, '$.confidence') END AS answered, CASE WHEN json_extract(extra, '$.decision') IN ('ignored', 'noise') THEN json_extract(extra, '$.confidence') END AS ignored, CASE WHEN json_extract(extra, '$.decision') = 'clarify' THEN json_extract(extra, '$.confidence') END AS asked_to_repeat FROM events WHERE kind = 'stt' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() ORDER BY ts",
+          "queryText": "SELECT ts AS time, CASE WHEN json_extract(extra, '$.decision') IN ('reply', 'woke') THEN json_extract(extra, '$.confidence') END AS answered, CASE WHEN json_extract(extra, '$.decision') IN ('ignored', 'noise') THEN json_extract(extra, '$.confidence') END AS ignored, CASE WHEN json_extract(extra, '$.decision') = 'clarify' THEN json_extract(extra, '$.confidence') END AS asked_to_repeat FROM events WHERE kind = 'stt' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 1,
+          "custom": {
+            "drawStyle": "points",
+            "pointSize": 8,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Speech-to-text: seconds per utterance",
+      "description": "",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 21,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "time series",
+          "rawQueryText": "SELECT ts AS time, ms / 1000.0 AS transcribe_s, json_extract(extra, '$.audio_s') AS audio_s FROM events WHERE kind = 'stt' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() ORDER BY ts",
+          "queryText": "SELECT ts AS time, ms / 1000.0 AS transcribe_s, json_extract(extra, '$.audio_s') AS audio_s FROM events WHERE kind = 'stt' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() ORDER BY ts",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "points",
+            "pointSize": 7
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 13,
+      "type": "table",
+      "title": "Slowest turns",
+      "description": "",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 29,
+        "w": 16,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "table",
+          "rawQueryText": "SELECT datetime(ts, 'unixepoch', 'localtime') AS at, profile_id, purpose AS mode, ROUND(ms / 1000.0, 1) AS total_s, json_extract(extra, '$.stt') AS stt_s, json_extract(extra, '$.llm_first_sentence') AS first_sentence_s, json_extract(extra, '$.first_audio_sent') AS first_audio_s FROM events WHERE kind = 'turn' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() ORDER BY ms DESC LIMIT 15",
+          "queryText": "SELECT datetime(ts, 'unixepoch', 'localtime') AS at, profile_id, purpose AS mode, ROUND(ms / 1000.0, 1) AS total_s, json_extract(extra, '$.stt') AS stt_s, json_extract(extra, '$.llm_first_sentence') AS first_sentence_s, json_extract(extra, '$.first_audio_sent') AS first_audio_s FROM events WHERE kind = 'turn' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() ORDER BY ms DESC LIMIT 15",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 14,
+      "type": "table",
+      "title": "Lookups",
+      "description": "Each Tavily search uses API credits.",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "ronnie-metrics"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 29,
+        "w": 8,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "ronnie-metrics"
+          },
+          "queryType": "table",
+          "rawQueryText": "SELECT purpose AS tool, COUNT(*) AS calls, SUM(ok = 0) AS failed, ROUND(AVG(ms) / 1000.0, 2) AS avg_s, ROUND(AVG(json_extract(extra, '$.results')), 1) AS avg_results FROM events WHERE kind = 'lookup' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() GROUP BY purpose",
+          "queryText": "SELECT purpose AS tool, COUNT(*) AS calls, SUM(ok = 0) AS failed, ROUND(AVG(ms) / 1000.0, 2) AS avg_s, ROUND(AVG(json_extract(extra, '$.results')), 1) AS avg_results FROM events WHERE kind = 'lookup' AND ts BETWEEN $__unixEpochFrom() AND $__unixEpochTo() GROUP BY purpose",
+          "timeColumns": [
+            "time"
+          ]
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {}
+    }
+  ]
+}
